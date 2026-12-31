@@ -1,0 +1,455 @@
+/// Windows Installer `_StringPool` and `_StringData` codec.
+///
+/// Supports:
+/// - 16-bit (`2`-byte) and 24-bit long (`3`-byte) string references controlled by header bit
+///   `0x8000_0000` (bit 15 of the high 16-bit header word).
+/// - Strings `> 65535` bytes encoded via `(length = 0u16, refcount > 0u16, ext_length: u32)`.
+/// - Windows codepages (`Utf8` = 65001, `Windows1252` = 1252, `UsAscii`, `Iso88591`, etc.).
+/// - Zero-allocation `StringPoolView` + O(1) stack-indexed lookup (`build_index_into`).
+/// - Owned `StringPool` with `std.SecureMap` O(1) deduplication and `0xFFFF` refcount ceiling.
+namespace msi_installer
+
+/// Header flag bit in `_StringPool` word 0 indicating 24-bit (3-byte) string references.
+pub const LONG_STRING_REFS_BIT: u32 = 0x8000_0000u32
+
+/// Maximum 24-bit string pool reference ID (`0x00FF_FFFF`).
+pub const MAX_STRING_REF: u32 = 0x00FF_FFFFu32
+
+/// Stream table name for string pool metadata.
+pub const STRING_POOL_TABLE_NAME: str = "_StringPool"
+
+/// Stream table name for concatenated string payload bytes.
+pub const STRING_DATA_TABLE_NAME: str = "_StringData"
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation StringPoolView
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation read-only view over `_StringPool` and `_StringData`.
+@derive(Copy)
+pub struct StringPoolView {
+    pub codepage: CodePage
+    pub long_string_refs: bool
+    pub num_strings: u32
+    pub pool_map: CfbStreamMap
+    pub data_map: CfbStreamMap
+}
+
+/// Open and validate `_StringPool` + `_StringData` from `cfb` with `0` heap allocations.
+pub fn StringPoolView.open(cfb: CfbView) -> StringPoolView fails { MsiError } {
+    let name_buf: [u8; 64] = [0u8; 64]
+    let pool_nlen: u64 = encode_stream_name_utf16le_into(STRING_POOL_TABLE_NAME, true, mut name_buf)?
+    let .Some(pool_entry) = cfb.find_root_child_utf16le(name_buf[0u64..pool_nlen])? else {
+        fail .MissingStringPool
+    }
+    let data_nlen: u64 = encode_stream_name_utf16le_into(STRING_DATA_TABLE_NAME, true, mut name_buf)?
+    let .Some(data_entry) = cfb.find_root_child_utf16le(name_buf[0u64..data_nlen])? else {
+        fail .MissingStringData
+    }
+    if pool_entry.stream_len < 4u64 {
+        fail .CorruptStringPool
+    }
+    let pool_map: CfbStreamMap = CfbStreamMap.from_entry(cfb, pool_entry)?
+    let data_map: CfbStreamMap = CfbStreamMap.from_entry(cfb, data_entry)?
+
+    let hdr: u32 = pool_map.read_u32_le_at(cfb, 0u64)?
+    let long_string_refs: bool = (hdr & LONG_STRING_REFS_BIT) != 0u32
+    let cp_id: u32 = hdr & (0x7FFF_FFFFu32)
+    let codepage: CodePage = CodePage.from_id(cp_id)?
+
+    // Single zero-alloc validation pass over `_StringPool` entries.
+    let pos: u64 = 4u64
+    let plen: u64 = pool_map.stream_len
+    let dlen: u64 = data_map.stream_len
+    let total_data: u64 = 0u64
+    let count: u64 = 0u64
+
+    while pos + 4u64 <= plen {
+        let len16: u16 = pool_map.read_u16_le_at(cfb, pos)?
+        let refcount: u16 = pool_map.read_u16_le_at(cfb, pos + 2u64)?
+        pos += 4u64
+        let slen: u64 = if len16 == 0u16 && refcount > 0u16 {
+            if pos + 4u64 > plen {
+                fail .CorruptStringPool
+            }
+            let ext: u32 = pool_map.read_u32_le_at(cfb, pos)?
+            pos += 4u64
+            ext.to_u64()
+        } else {
+            len16.to_u64()
+        }
+        total_data = checked_add_u64(total_data, slen)?
+        if total_data > dlen {
+            fail .CorruptStringPool
+        }
+        count += 1u64
+        if count > cfb.limits.max_strings || count > MAX_STRING_REF.to_u64() {
+            fail .LimitsExceeded
+        }
+    }
+    if pos != plen {
+        fail .CorruptStringPool
+    }
+    StringPoolView {
+        codepage,
+        long_string_refs,
+        num_strings: count.to_u32(),
+        pool_map,
+        data_map,
+    }
+}
+
+/// Populate caller-provided O(1) lookup slices `(offsets, lens)` with byte offset & length
+/// inside `_StringData` for each string `1..=num_strings` (`0` heap allocations).
+///
+/// Returns `num_strings`. Fails with `BufferTooSmall` if `offsets.len()` or `lens.len()`
+/// is smaller than `num_strings`.
+pub fn StringPoolView.build_index_into(
+    sp: StringPoolView,
+    cfb: CfbView,
+    mut offsets: [u32],
+    mut lens: [u32],
+) -> u32 fails { MsiError } {
+    let n: u64 = sp.num_strings.to_u64()
+    if offsets.len() < n {
+        fail .BufferTooSmall { needed: n, capacity: offsets.len() }
+    }
+    if lens.len() < n {
+        fail .BufferTooSmall { needed: n, capacity: lens.len() }
+    }
+    let pos: u64 = 4u64
+    let plen: u64 = sp.pool_map.stream_len
+    let data_off: u64 = 0u64
+    let idx: u64 = 0u64
+    while pos + 4u64 <= plen && idx < n {
+        let len16: u16 = sp.pool_map.read_u16_le_at(cfb, pos)?
+        let refcount: u16 = sp.pool_map.read_u16_le_at(cfb, pos + 2u64)?
+        pos += 4u64
+        let slen: u32 = if len16 == 0u16 && refcount > 0u16 {
+            let ext: u32 = sp.pool_map.read_u32_le_at(cfb, pos)?
+            pos += 4u64
+            ext
+        } else {
+            len16.to_u32()
+        }
+        offsets[idx] = data_off.to_u32()
+        lens[idx] = slen
+        data_off += slen.to_u64()
+        idx += 1u64
+    }
+    sp.num_strings
+}
+
+/// Zero-allocation O(1) UTF-8 string lookup using a prebuilt `(offsets, lens)` index.
+///
+/// For `str_ref == 0` or `str_ref > num_strings`, writes `0` bytes and returns `0`
+/// (matching upstream `StringPool::get` semantics for out-of-range refs).
+pub fn StringPoolView.decode_indexed_into(
+    sp: StringPoolView,
+    cfb: CfbView,
+    str_ref: u32,
+    offsets: [u32],
+    lens: [u32],
+    mut out_utf8: [u8],
+) -> u64 fails { MsiError } {
+    if str_ref == 0u32 || str_ref > sp.num_strings {
+        return 0u64
+    }
+    let idx: u64 = (str_ref - 1u32).to_u64()
+    if idx >= offsets.len() || idx >= lens.len() {
+        fail .InvalidStringRef { id: str_ref }
+    }
+    let doff: u64 = offsets[idx].to_u64()
+    let dlen: u64 = lens[idx].to_u64()
+    if dlen == 0u64 {
+        return 0u64
+    }
+    // Fast path: string lies completely inside a single CFB sector -> 0 intermediate copy!
+    if sp.data_map.contiguous_slice(cfb, doff, dlen)? is .Some(raw) {
+        return sp.codepage.decode_into(raw, mut out_utf8)?
+    }
+    // Cross-sector path: read raw bytes into temporary stack buffer if UTF-8 or single-byte cp.
+    if sp.codepage == .Utf8 {
+        if dlen > out_utf8.len() {
+            fail .BufferTooSmall { needed: dlen, capacity: out_utf8.len() }
+        }
+        sp.data_map.read_exact_at(cfb, doff, mut out_utf8[0u64..dlen])?
+        // Verify pure ASCII fast path; if non-ASCII, run lossy UTF-8 validation via scratch.
+        let has_hi: bool = false
+        let i: u64 = 0u64
+        while i < dlen {
+            if out_utf8[i] >= 0x80u8 {
+                has_hi = true
+                break
+            }
+            i += 1u64
+        }
+        if !has_hi {
+            return dlen
+        }
+        // Non-ASCII UTF-8 straddling a sector boundary: validate in-place via std.bytes.validate_utf8.
+        let valid_utf8: bool = try {
+            std.bytes.validate_utf8(out_utf8[0u64..dlen])?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if valid_utf8 {
+            return dlen
+        }
+        if dlen <= 512u64 {
+            let tmp: [u8; 512] = [0u8; 512]
+            let j: u64 = 0u64
+            while j < dlen {
+                tmp[j] = out_utf8[j]
+                j += 1u64
+            }
+            return sp.codepage.decode_into(tmp[0u64..dlen], mut out_utf8)?
+        }
+        return dlen
+    }
+    if dlen > 1024u64 {
+        fail .BufferTooSmall { needed: dlen, capacity: 1024u64 }
+    }
+    let tmp: [u8; 1024] = [0u8; 1024]
+    sp.data_map.read_exact_at(cfb, doff, mut tmp[0u64..dlen])?
+    sp.codepage.decode_into(tmp[0u64..dlen], mut out_utf8)?
+}
+
+/// Zero-allocation O(N) lookup for `str_ref` without needing a caller index array.
+pub fn StringPoolView.decode_scan_into(
+    sp: StringPoolView,
+    cfb: CfbView,
+    str_ref: u32,
+    mut out_utf8: [u8],
+) -> u64 fails { MsiError } {
+    if str_ref == 0u32 || str_ref > sp.num_strings {
+        return 0u64
+    }
+    let pos: u64 = 4u64
+    let data_off: u64 = 0u64
+    let cur: u32 = 1u32
+    while cur <= str_ref {
+        let len16: u16 = sp.pool_map.read_u16_le_at(cfb, pos)?
+        let refcount: u16 = sp.pool_map.read_u16_le_at(cfb, pos + 2u64)?
+        pos += 4u64
+        let slen: u64 = if len16 == 0u16 && refcount > 0u16 {
+            let ext: u32 = sp.pool_map.read_u32_le_at(cfb, pos)?
+            pos += 4u64
+            ext.to_u64()
+        } else {
+            len16.to_u64()
+        }
+        if cur == str_ref {
+            if slen == 0u64 {
+                return 0u64
+            }
+            if sp.data_map.contiguous_slice(cfb, data_off, slen)? is .Some(raw) {
+                return sp.codepage.decode_into(raw, mut out_utf8)?
+            }
+            if slen > 1024u64 {
+                fail .BufferTooSmall { needed: slen, capacity: 1024u64 }
+            }
+            let tmp: [u8; 1024] = [0u8; 1024]
+            sp.data_map.read_exact_at(cfb, data_off, mut tmp[0u64..slen])?
+            return sp.codepage.decode_into(tmp[0u64..slen], mut out_utf8)?
+        }
+        data_off += slen
+        cur += 1u32
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Owned StringPool (Read + Write + Deduplication)
+// ---------------------------------------------------------------------------
+
+/// One entry in an owned MSI `StringPool`.
+@derive(Eq, Show)
+pub struct StringPoolEntry {
+    pub text: str
+    pub refcount: u16
+}
+
+/// Owned MSI string pool with O(1) `std.SecureMap` deduplication and serializer.
+pub struct StringPool {
+    pub codepage: CodePage
+    pub long_string_refs: bool
+    pub entries: Vec<StringPoolEntry>
+    priv index: std.SecureMap<str, u32>
+}
+
+priv fn msi_sip_key() -> std.crypto.SipKey {
+    let k: [u8; 16] = [
+        0x4Du8, 0x53u8, 0x49u8, 0x5Fu8, 0x53u8, 0x50u8, 0x4Fu8, 0x4Fu8,
+        0x4Cu8, 0x32u8, 0x33u8, 0x30u8, 0xA5u8, 0x5Au8, 0x3Cu8, 0xC3u8,
+    ]
+    std.crypto.SipKey.from_bytes(k)
+}
+
+/// Create a new empty `StringPool` for `codepage`.
+pub fn StringPool.new(codepage: CodePage) -> StringPool {
+    StringPool {
+        codepage,
+        long_string_refs: false,
+        entries: Vec.new<StringPoolEntry>(),
+        index: std.SecureMap.with_key<str, u32>(msi_sip_key()),
+    }
+}
+
+/// Create a new empty `StringPool` with explicit `long_string_refs` mode (24-bit refs).
+pub fn StringPool.new_with_long_refs(codepage: CodePage, long_string_refs: bool) -> StringPool {
+    StringPool {
+        codepage,
+        long_string_refs,
+        entries: Vec.new<StringPoolEntry>(),
+        index: std.SecureMap.with_key<str, u32>(msi_sip_key()),
+    }
+}
+
+/// Parse an owned `StringPool` from raw `_StringPool` and `_StringData` byte slices.
+pub fn StringPool.parse_bytes(
+    pool_bytes: [u8],
+    data_bytes: [u8],
+    limits: MsiLimits,
+) -> StringPool fails { MsiError } {
+    if pool_bytes.len() < 4u64 {
+        fail .CorruptStringPool
+    }
+    let hdr: u32 = read_u32_le(pool_bytes, 0u64)?
+    let long_string_refs: bool = (hdr & LONG_STRING_REFS_BIT) != 0u32
+    let codepage: CodePage = CodePage.from_id(hdr & 0x7FFF_FFFFu32)?
+
+    let entries: Vec<StringPoolEntry> = Vec.new<StringPoolEntry>()
+    let index: std.SecureMap<str, u32> = std.SecureMap.with_key<str, u32>(msi_sip_key())
+
+    let pos: u64 = 4u64
+    let plen: u64 = pool_bytes.len()
+    let data_pos: u64 = 0u64
+    let dlen: u64 = data_bytes.len()
+
+    while pos + 4u64 <= plen {
+        let len16: u16 = read_u16_le(pool_bytes, pos)?
+        let refcount: u16 = read_u16_le(pool_bytes, pos + 2u64)?
+        pos += 4u64
+        let slen: u64 = if len16 == 0u16 && refcount > 0u16 {
+            if pos + 4u64 > plen {
+                fail .CorruptStringPool
+            }
+            let ext: u32 = read_u32_le(pool_bytes, pos)?
+            pos += 4u64
+            ext.to_u64()
+        } else {
+            len16.to_u64()
+        }
+        let end_data: u64 = checked_add_u64(data_pos, slen)?
+        if end_data > dlen {
+            fail .CorruptStringPool
+        }
+        let decoded: str = codepage.decode_to_str(data_bytes[data_pos..end_data])?
+        data_pos = end_data
+        let ref_id: u32 = (entries.len() + 1u64).to_u32()
+        if refcount > 0u16 && refcount < 0xFFFFu16 && !index.contains(decoded) {
+            index.insert(decoded.clone(), ref_id)
+        }
+        entries.push(StringPoolEntry { text: move decoded, refcount })
+        if entries.len() > limits.max_strings {
+            fail .LimitsExceeded
+        }
+    }
+    if pos != plen {
+        fail .CorruptStringPool
+    }
+    StringPool {
+        codepage,
+        long_string_refs,
+        entries,
+        index,
+    }
+}
+
+/// Number of entries in the string pool (including unused refcount-0 slots).
+@inline(always)
+pub fn StringPool.len(sp: StringPool) -> u64 {
+    sp.entries.len()
+}
+
+/// Look up the string for 1-based `ref_id` (returns `""` if `0` or out of range).
+pub fn StringPool.get_str(sp: StringPool, ref_id: u32) -> view str {
+    if ref_id == 0u32 {
+        return ""
+    }
+    let idx: u64 = (ref_id - 1u32).to_u64()
+    if idx < sp.entries.len() {
+        sp.entries[idx].text
+    } else {
+        ""
+    }
+}
+
+/// Return the refcount for 1-based `ref_id` (`0` if out of range).
+pub fn StringPool.refcount(sp: StringPool, ref_id: u32) -> u16 {
+    if ref_id == 0u32 {
+        return 0u16
+    }
+    let idx: u64 = (ref_id - 1u32).to_u64()
+    if idx < sp.entries.len() {
+        sp.entries[idx].refcount
+    } else {
+        0u16
+    }
+}
+
+/// Intern `text` into the pool (incrementing refcount if already present and `< 0xFFFF`),
+/// returning its 1-based `StringRef` ID.
+pub fn StringPool.incref(mut sp: StringPool, text: str) -> u32 fails { MsiError } {
+    if sp.index.get_view(text) is .Some(existing_id) {
+        let idx: u64 = (existing_id - 1u32).to_u64()
+        if idx < sp.entries.len() && sp.entries[idx].refcount > 0u16 && sp.entries[idx].refcount < 0xFFFFu16 {
+            sp.entries[idx].refcount += 1u16
+            if sp.entries[idx].refcount == 0xFFFFu16 {
+                let _ = sp.index.remove(text)
+            }
+            return existing_id
+        }
+    }
+    if sp.entries.len() >= 65535u64 && !sp.long_string_refs {
+        sp.long_string_refs = true
+    }
+    if sp.entries.len() >= MAX_STRING_REF.to_u64() {
+        fail .LimitsExceeded
+    }
+    let new_id: u32 = (sp.entries.len() + 1u64).to_u32()
+    sp.index.insert(text.clone(), new_id)
+    sp.entries.push(StringPoolEntry { text: text.clone(), refcount: 1u16 })
+    new_id
+}
+
+/// Serialize `_StringPool` and `_StringData` binary streams.
+pub fn StringPool.encode_streams(sp: StringPool) -> (Vec<u8>, Vec<u8>) {
+    let pool_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + sp.entries.len() * 4u64)
+    let data_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp.entries.len() * 16u64)
+
+    let hdr: u32 = sp.codepage.id() | (if sp.long_string_refs { LONG_STRING_REFS_BIT } else { 0u32 })
+    pool_out.push_u32_le(hdr)
+
+    let i: u64 = 0u64
+    let n: u64 = sp.entries.len()
+    while i < n {
+        let rc: u16 = sp.entries[i].refcount
+        let enc: Vec<u8> = sp.codepage.encode_from_str(sp.entries[i].text)
+        let elen: u64 = enc.len()
+        if elen > 65535u64 && rc > 0u16 {
+            pool_out.push_u16_le(0u16)
+            pool_out.push_u16_le(rc)
+            pool_out.push_u32_le(elen.to_u32())
+        } else {
+            pool_out.push_u16_le(elen.to_u16())
+            pool_out.push_u16_le(rc)
+        }
+        data_out.push_bytes(enc.view_of())
+        i += 1u64
+    }
+
+    (std.bytes.Bytes.into_vec(move pool_out), std.bytes.Bytes.into_vec(move data_out))
+}

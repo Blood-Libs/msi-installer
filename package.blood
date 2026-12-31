@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation codec for Microsoft Windows Installer packages (`.msi`, `.msm`,
+/// `.msp`, `.mst`): embedded zero-dependency MS-CFB / OLE2 v3 & v4 container reader + v3 writer,
+/// 6-bit compressed MSI stream name codec (`0x3800..0x4840`), `_StringPool` + `_StringData`
+/// (UTF-8, Windows-1252, ISO-8859-1, US-ASCII; 16-bit & 24-bit long string refs; `> 64 KiB`
+/// extended strings), `_Tables` + `_Columns` typed relational schema (`Int16`/`Int32`/`Str`/
+/// `Binary` + nullable/localizable/primary-key flags), transposed columnar row cursor
+/// (`MsiTableCursor`) & zero-alloc `MsiPackageView`, OLE `SummaryInformation` property set
+/// codec, embedded binary stream reader, and canonical `MsiWriter` with full round-trip parity.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "msi_installer"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

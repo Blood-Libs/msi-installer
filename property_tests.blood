@@ -1,0 +1,391 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `MsiPackageView`,
+/// `SummaryInfoView`, `StringPoolView`, `MsiTableCursor`, stream name codecs, and
+/// CodePage decoders, plus `std.Tape` property round-trips and zero-trap fuzzing.
+namespace msi_installer
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_msi_walk(data: [u8]) -> u64 fails { MsiError } {
+    let view: MsiPackageView = MsiPackageView.open(data)?
+    let acc: u64 = view.codepage().id().to_u64()
+    if view.long_string_refs() {
+        acc = acc ^ 0x1234u64
+    }
+
+    // Zero-alloc SummaryInfo reads
+    let sbuf: [u8; 512] = [0u8; 512]
+    if view.summary.read_lpstr_into(view.cfb, PID_TITLE, mut sbuf)? is .Some(n) {
+        acc = (acc * 131u64) ^ n
+    }
+    if view.summary.read_lpstr_into(view.cfb, PID_AUTHOR, mut sbuf)? is .Some(n) {
+        acc = (acc * 131u64) ^ n
+    }
+    if view.summary.read_arch_into(view.cfb, mut sbuf)? is .Some(n) {
+        acc = (acc * 131u64) ^ n
+    }
+    if view.summary.read_i4(view.cfb, PID_PAGE_COUNT)? is .Some(pc) {
+        acc = (acc * 131u64) ^ pc.to_u32().to_u64()
+    }
+
+    // Zero-alloc O(1) StringPool index on stack
+    let offsets: [u32; 512] = [0u32; 512]
+    let lens: [u32; 512] = [0u32; 512]
+    let num_strings: u32 = view.string_pool.build_index_into(view.cfb, mut offsets, mut lens)?
+    acc = (acc * 131u64) ^ num_strings.to_u64()
+
+    // Zero-alloc sorted table catalog + transposed columnar cell traversal
+    let tslots: [TableNameSlot; 32] = [TableNameSlot.empty(); 32]
+    let ntables: u64 = view.list_tables_sorted_into(offsets, lens, mut tslots)?
+    let cspecs: [ColumnSpec; 32] = [ColumnSpec.empty(); 32]
+    let row_buf: [MsiValueRef; 32] = [.Null; 32]
+
+    let ti: u64 = 0u64
+    while ti < ntables {
+        let tname: [u8] = tslots[ti].name_utf8[0u64..tslots[ti].name_len]
+        let cur: MsiTableCursor = view.open_table_cursor_into(tname, offsets, lens, mut cspecs)?
+        acc = (acc * 31u64) ^ cur.col_count ^ cur.num_rows
+        let ri: u64 = 0u64
+        while ri < cur.num_rows {
+            let nc: u64 = cur.read_row_into(view.cfb, ri, mut row_buf)?
+            let ci: u64 = 0u64
+            while ci < nc {
+                match row_buf[ci] {
+                    .Null => acc = (acc * 17u64) ^ 1u64,
+                    .Int { value } => acc = (acc * 17u64) ^ value.to_u32().to_u64(),
+                    .StrRef { id } => {
+                        let sl: u64 = view.string_pool.decode_indexed_into(
+                            view.cfb,
+                            id,
+                            offsets,
+                            lens,
+                            mut sbuf,
+                        )?
+                        acc = (acc * 17u64) ^ sl
+                        if sl > 0u64 {
+                            acc = acc ^ sbuf[0u64].to_u64()
+                        }
+                    }
+                    .Binary => acc = (acc * 17u64) ^ 3u64,
+                }
+                ci += 1u64
+            }
+            ri += 1u64
+        }
+        ti += 1u64
+    }
+
+    // Zero-alloc embedded binary stream traversal
+    let bslots: [BinaryStreamSlot; 16] = [BinaryStreamSlot.empty(); 16]
+    let nbins: u64 = view.list_binary_streams_sorted_into(mut bslots)?
+    let scratch: [u8; 512] = [0u8; 512]
+    let bi: u64 = 0u64
+    while bi < nbins {
+        let smap: CfbStreamMap = CfbStreamMap.from_entry(view.cfb, bslots[bi].entry)?
+        let pos: u64 = 0u64
+        while pos < smap.stream_len {
+            let rem: u64 = smap.stream_len - pos
+            let take: u64 = if rem < 512u64 { rem } else { 512u64 }
+            smap.read_exact_at(view.cfb, pos, mut scratch[0u64..take])?
+            acc = (acc * 29u64) ^ scratch[0u64].to_u64() ^ take
+            pos += take
+        }
+        bi += 1u64
+    }
+    acc
+}
+
+test "budget_zero_alloc_full_msi_view_tables_and_streams" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.summary.title = .Some("Zero Alloc Package")
+    w.summary.author = .Some("Blood-Libs")
+    w.summary.set_arch_and_languages("x64", [1033u16])?
+    w.summary.page_count = .Some(500i32)
+
+    w.create_table("Property", [
+        Column.with_flags("Property", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.localizable()),
+    ])?
+    w.create_table("Metrics", [
+        Column.with_flags("Id", .Int16, ColumnFlags.pk()),
+        Column.with_flags("Score", .Int32, ColumnFlags.nullable()),
+        Column.with_flags("Tag", .Str { max_len: 64u16 }, ColumnFlags.nullable()),
+    ])?
+
+    let i: i32 = 1i32
+    while i <= 20i32 {
+        w.insert_row("Property", [.Str { value: "Prop_$i" }, .Str { value: "Val_$i" }])?
+        if (i % 3i32) == 0i32 {
+            w.insert_row("Metrics", [.Int { value: i }, .Null, .Null])?
+        } else {
+            w.insert_row("Metrics", [.Int { value: -i }, .Int { value: i * 10000i32 }, .Str { value: "tag_$i" }])?
+        }
+        i += 1i32
+    }
+
+    let mini_blob: Vec<u8> = Vec.filled<u8>(320u64, 0xABu8)
+    let reg_blob: Vec<u8> = Vec.filled<u8>(4608u64, 0x5Cu8)
+    w.add_stream("Icon.Main.ico", mini_blob.view_of())?
+    w.add_stream("media1.cab", reg_blob.view_of())?
+
+    let img: Vec<u8> = w.build()?
+    let digest: u64 = zero_alloc_full_msi_walk(img.view_of())?
+    assert digest != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_streamname_roundtrip_check(name: [u8], is_table: bool) -> bool fails { MsiError } {
+    let u16buf: [u8; 64] = [0u8; 64]
+    let u8buf: [u8; 128] = [0u8; 128]
+    let n16: u64 = encode_stream_name_utf16le_into(name, is_table, mut u16buf)?
+    let dec: (u64, bool) = decode_stream_name_utf16le_into(u16buf[0u64..n16], mut u8buf)?
+    dec.1 == is_table && bytes_eq(u8buf[0u64..dec.0], name)
+}
+
+test "budget_zero_alloc_streamname_codec" {
+    assert zero_alloc_streamname_roundtrip_check("_Columns", true)?
+    assert zero_alloc_streamname_roundtrip_check("InstallExecuteSequence", true)?
+    assert zero_alloc_streamname_roundtrip_check("Binary.Banner.bmp", false)?
+    assert zero_alloc_streamname_roundtrip_check("¿Qué pasa?", false)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_codepage_decode_check(cp: CodePage, src: [u8], expected: [u8]) -> bool fails { MsiError } {
+    let dst: [u8; 128] = [0u8; 128]
+    let n: u64 = cp.decode_into(src, mut dst)?
+    bytes_eq(dst[0u64..n], expected)
+}
+
+test "budget_zero_alloc_codepage_decoders" {
+    let cp1252_in: [u8; 5] = [0x80u8, 0x31u8, 0x30u8, 0x97u8, 0xE9u8]
+    assert zero_alloc_codepage_decode_check(.Windows1252, cp1252_in, "€10—é")?
+    assert zero_alloc_codepage_decode_check(.Utf8, "Olá MSI!", "Olá MSI!")?
+    assert zero_alloc_codepage_decode_check(.UsAscii, "ASCII_123", "ASCII_123")?
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_ident(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._"
+    let len: u64 = 1u64 + t.pick(max_len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    // First char must be letter or '_' for MSI identifier compatibility
+    let first_idx: u64 = t.pick(52u64)
+    b.push_byte(alphabet[first_idx])
+    let i: u64 = 1u64
+    while i < len {
+        b.push_byte(alphabet[t.pick(64u64)])
+        i += 1u64
+    }
+    b.to_str() catch { std.Malformed { .. } => "A" }
+}
+
+test "prop_streamname_6bit_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let is_table: bool = t.pick(2u64) == 0u64
+        let name: str = tape_ident(mut t, 28u64)
+        assert is_valid_stream_name(name, is_table)
+        let enc: str = encode_stream_name(name, is_table)?
+        let dec: (str, bool) = decode_stream_name(enc)?
+        assert dec.0 == name
+        assert dec.1 == is_table
+        assert zero_alloc_streamname_roundtrip_check(name, is_table)?
+    }
+}
+
+test "prop_columnar_int16_int32_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..64u64 {
+        // Test full valid Int16 range [-32767, 32767]
+        let v16: i32 = t.pick(65_535u64).to_i32() - 32_767i32
+        let w16: u16 = encode_msi_int16(v16)?
+        assert w16 != 0u16
+        assert decode_msi_int16(w16) == .Int { value: v16 }
+
+        // Test wide Int32 values across negative and positive space (excluding i32::MIN)
+        let raw32: u32 = (t.pick(0xFFFFu64) << 16u64 | t.pick(0xFFFFu64)).to_u32()
+        let v32: i32 = if raw32 == 0x8000_0000u32 { 0i32 } else { raw32.to_i32() }
+        let w32: u32 = encode_msi_int32(v32)?
+        assert w32 != 0u32
+        assert decode_msi_int32(w32) == .Int { value: v32 }
+    }
+}
+
+test "prop_msi_writer_owned_and_view_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for trial in 0u64..6u64 {
+        let long_refs: bool = (trial & 1u64) == 1u64
+        let cp: CodePage = if (trial % 3u64) == 0u64 { .Windows1252 } else { .Utf8 }
+        let w: MsiWriter = MsiWriter.new(.Installer)
+        w.set_codepage(cp)
+        w.set_long_string_refs(long_refs)
+        w.summary.author = .Some("Author_$trial")
+        w.summary.page_count = .Some((200u64 + trial * 50u64).to_i32())
+
+        w.create_table("Data", [
+            Column.with_flags("Id", .Int16, ColumnFlags.pk()),
+            Column.with_flags("Big", .Int32, ColumnFlags.nullable()),
+            Column.with_flags("Name", .Str { max_len: 64u16 }, ColumnFlags.nullable()),
+        ])?
+
+        let nrows: u64 = 1u64 + t.pick(12u64)
+        let ri: u64 = 0u64
+        while ri < nrows {
+            let pk: i32 = (ri.to_i32() * 7i32) - 20i32
+            let big: MsiValue = if t.pick(3u64) == 0u64 {
+                .Null
+            } else {
+                .Int { value: t.pick(1_000_000u64).to_i32() - 500_000i32 }
+            }
+            let nm: MsiValue = if t.pick(4u64) == 0u64 {
+                .Null
+            } else {
+                .Str { value: tape_ident(mut t, 20u64) }
+            }
+            w.insert_row("Data", [.Int { value: pk }, move big, move nm])?
+            ri += 1u64
+        }
+
+        let blob_len: u64 = t.pick(5000u64)
+        let blob: Vec<u8> = Vec.with_capacity<u8>(blob_len)
+        let bi: u64 = 0u64
+        while bi < blob_len {
+            blob.push(((bi * 23u64 + trial) & 0xFFu64).to_u8())
+            bi += 1u64
+        }
+        w.add_stream("Blob.dat", blob.view_of())?
+
+        let img: Vec<u8> = w.build()?
+        let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+        let view: MsiPackageView = MsiPackageView.open(img.view_of())?
+
+        assert pkg.string_pool.long_string_refs == long_refs
+        assert pkg.string_pool.codepage == cp
+        assert view.long_string_refs() == long_refs
+        assert pkg.rows_of("Data")?.len() == nrows
+        assert bytes_eq(pkg.stream_bytes("Blob.dat")?, blob.view_of())
+
+        // Verify zero-alloc view cursor matches owned MsiPackage rows cell-by-cell!
+        let offsets: [u32; 256] = [0u32; 256]
+        let lens: [u32; 256] = [0u32; 256]
+        let _ = view.string_pool.build_index_into(view.cfb, mut offsets, mut lens)?
+        let specs: [ColumnSpec; 32] = [ColumnSpec.empty(); 32]
+        let cur: MsiTableCursor = view.open_table_cursor_into("Data", offsets, lens, mut specs)?
+        assert cur.num_rows == nrows
+
+        let sbuf: [u8; 256] = [0u8; 256]
+        let rows: view Vec<MsiRow> = pkg.rows_of("Data")?
+        let r: u64 = 0u64
+        while r < nrows {
+            let c0: MsiValueRef = cur.read_cell(view.cfb, r, 0u64)?
+            let c1: MsiValueRef = cur.read_cell(view.cfb, r, 1u64)?
+            let c2: MsiValueRef = cur.read_cell(view.cfb, r, 2u64)?
+            if c0 is .Int { value: v0 } {
+                assert rows[r].values[0u64] == .Int { value: v0 }
+            } else {
+                assert false
+            }
+            match c1 {
+                .Null => assert rows[r].values[1u64] == .Null,
+                .Int { value: v1 } => assert rows[r].values[1u64] == .Int { value: v1 },
+                _ => assert false,
+            }
+            match c2 {
+                .Null => assert rows[r].values[2u64] == .Null,
+                .StrRef { id } => {
+                    let sl: u64 = view.string_pool.decode_indexed_into(view.cfb, id, offsets, lens, mut sbuf)?
+                    if rows[r].values[2u64] is .Str { value: s } {
+                        assert bytes_eq(sbuf[0u64..sl], s)
+                    } else {
+                        assert false
+                    }
+                }
+                _ => assert false,
+            }
+            r += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (Arbitrary & Mutated Wire Bytes)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let len: u64 = t.pick(1024u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let _r1: Result<MsiPackageView, MsiError> = try MsiPackageView.open(buf.view_of())
+        let _r2: Result<MsiPackage, MsiError> = try MsiPackage.open(buf.view_of())
+        let _r3: Result<SummaryInfo, MsiError> = try SummaryInfo.parse_bytes(buf.view_of())
+        let _r4: Result<StringPool, MsiError> = try StringPool.parse_bytes(
+            buf.view_of(),
+            buf.view_of(),
+            MsiLimits.default_limits(),
+        )
+        assert true
+    }
+}
+
+test "fuzz_bitflipped_valid_msi_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.summary.author = .Some("Fuzz Base")
+    w.create_table("Property", [
+        Column.with_flags("Property", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.none()),
+    ])?
+    w.insert_row("Property", [.Str { value: "Key" }, .Str { value: "Val" }])?
+    w.add_stream("Bin.dat", [1u8, 2u8, 3u8, 4u8])?
+    let base: Vec<u8> = w.build()?
+    let blen: u64 = base.len()
+
+    for _ in 0u64..40u64 {
+        let mut_img: Vec<u8> = Vec.with_capacity<u8>(blen)
+        let k: u64 = 0u64
+        while k < blen {
+            mut_img.push(base[k])
+            k += 1u64
+        }
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let pos: u64 = t.pick(blen)
+            let mask: u8 = (1u64 << t.pick(8u64)).to_u8()
+            mut_img[pos] = mut_img[pos] ^ mask
+            f += 1u64
+        }
+        let _rv: Result<MsiPackageView, MsiError> = try MsiPackageView.open(mut_img.view_of())
+        let _rp: Result<MsiPackage, MsiError> = try MsiPackage.open(mut_img.view_of())
+        assert true
+    }
+}
+
+test "fuzz_truncated_prefixes_of_valid_msi" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.create_table("Property", [
+        Column.with_flags("Property", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.none()),
+    ])?
+    w.insert_row("Property", [.Str { value: "A" }, .Str { value: "B" }])?
+    let base: Vec<u8> = w.build()?
+
+    let cut: u64 = 0u64
+    while cut < base.len() {
+        let res: Result<MsiPackageView, MsiError> = try MsiPackageView.open(base.view_of()[0u64..cut])
+        assert res.is_err()
+        cut += 257u64
+    }
+}

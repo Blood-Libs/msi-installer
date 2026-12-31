@@ -1,0 +1,1324 @@
+/// Embedded zero-dependency MS-CFB / OLE2 v3 (512B) & v4 (4096B) container layer.
+///
+/// Provides zero-allocation read views (`CfbView`, `CfbDirEntry`, `CfbStreamMap`,
+/// `CfbRootChildIter`) with cycle-safe FAT/DIFAT/MiniFAT traversal and O(log N) BST lookup,
+/// plus a canonical MS-CFB v3 encoder (`CfbBuilder`) generating balanced Red-Black directory
+/// trees compatible with Windows `msiexec`, `ole32`, and Rust `cfb 0.16` / `msi 0.11.1`.
+namespace msi_installer
+
+// ---------------------------------------------------------------------------
+// MS-CFB Wire Constants
+// ---------------------------------------------------------------------------
+
+pub const CFB_HEADER_LEN: u64 = 512u64
+pub const CFB_DIR_ENTRY_LEN: u64 = 128u64
+pub const CFB_HEADER_DIFAT_COUNT: u64 = 109u64
+pub const CFB_MINI_SECTOR_SHIFT: u16 = 6u16
+pub const CFB_MINI_SECTOR_LEN: u64 = 64u64
+pub const CFB_MINI_STREAM_CUTOFF: u32 = 4096u32
+
+pub const CFB_MAX_REG_SECT: u32 = 0xFFFF_FFFAu32
+pub const CFB_DIFSECT: u32 = 0xFFFF_FFFCu32
+pub const CFB_FATSECT: u32 = 0xFFFF_FFFDu32
+pub const CFB_ENDOFCHAIN: u32 = 0xFFFF_FFFEu32
+pub const CFB_FREESECT: u32 = 0xFFFF_FFFFu32
+pub const CFB_NO_STREAM: u32 = 0xFFFF_FFFFu32
+
+pub const CFB_OBJ_UNKNOWN: u8 = 0u8
+pub const CFB_OBJ_STORAGE: u8 = 1u8
+pub const CFB_OBJ_STREAM: u8 = 2u8
+pub const CFB_OBJ_ROOT: u8 = 5u8
+
+pub const CFB_COLOR_RED: u8 = 0u8
+pub const CFB_COLOR_BLACK: u8 = 1u8
+
+/// Maximum sector indices cached inline inside `CfbStreamMap` (1 KiB stack = 128 KiB v3 stream).
+pub const CFB_STREAM_MAP_INLINE: u64 = 256u64
+
+priv const CFB_MAGIC: [u8; 8] = [
+    0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8,
+]
+
+// ---------------------------------------------------------------------------
+// MS-CFB Header & Directory Entry
+// ---------------------------------------------------------------------------
+
+/// Parsed MS-CFB v3 or v4 compound file header.
+@derive(Copy, Eq, Show)
+pub struct CfbHeader {
+    pub major_version: u16
+    pub minor_version: u16
+    pub sector_shift: u16
+    pub sector_len: u64
+    pub num_dir_sectors: u32
+    pub num_fat_sectors: u32
+    pub first_dir_sector: u32
+    pub first_minifat_sector: u32
+    pub num_minifat_sectors: u32
+    pub first_difat_sector: u32
+    pub num_difat_sectors: u32
+    pub mini_stream_cutoff: u32
+}
+
+/// Parsed 128-byte MS-CFB directory entry.
+@derive(Copy, Eq, Show)
+pub struct CfbDirEntry {
+    pub id: u32
+    pub name_utf16: [u8; 64]
+    pub name_utf16_bytes: u64
+    pub obj_type: u8
+    pub color: u8
+    pub left_sibling: u32
+    pub right_sibling: u32
+    pub child: u32
+    pub clsid: [u8; 16]
+    pub start_sector: u32
+    pub stream_len: u64
+}
+
+/// Zero-allocation read-only view over an MS-CFB v3 or v4 byte slice.
+@derive(Copy)
+pub struct CfbView {
+    pub data: [u8]
+    pub header: CfbHeader
+    pub root: CfbDirEntry
+    pub limits: MsiLimits
+}
+
+// ---------------------------------------------------------------------------
+// MS-CFB UTF-16LE Shortlex Uppercase Name Ordering (MS-CFB §2.6.4)
+// ---------------------------------------------------------------------------
+
+/// Uppercase a BMP UTF-16 code unit following Windows `ole32` / MS-CFB §2.6.4 rules.
+@inline
+pub fn cfb_upper_u16(u: u16) -> u16 {
+    if u < 0x0080u16 {
+        if u >= 97u16 && u <= 122u16 {
+            return u - 32u16
+        }
+        return u
+    }
+    if u >= 0x00E0u16 && u <= 0x00FEu16 {
+        if u != 0x00F7u16 {
+            return u - 32u16
+        }
+        return u
+    }
+    if u == 0x00FFu16 {
+        return 0x0178u16
+    }
+    if u >= 0x0101u16 && u <= 0x0137u16 {
+        if (u & 1u16) == 1u16 {
+            return u - 1u16
+        }
+        return u
+    }
+    if u >= 0x013Au16 && u <= 0x0148u16 {
+        if (u & 1u16) == 0u16 {
+            return u - 1u16
+        }
+        return u
+    }
+    if u >= 0x014Bu16 && u <= 0x0177u16 {
+        if (u & 1u16) == 1u16 {
+            return u - 1u16
+        }
+        return u
+    }
+    if u >= 0x017Au16 && u <= 0x017Eu16 {
+        if (u & 1u16) == 0u16 {
+            return u - 1u16
+        }
+        return u
+    }
+    if u >= 0x03B1u16 && u <= 0x03CBu16 {
+        if u == 0x03C2u16 {
+            return 0x03A3u16
+        }
+        return u - 32u16
+    }
+    if u == 0x03ACu16 {
+        return 0x0386u16
+    }
+    if u >= 0x03ADu16 && u <= 0x03AFu16 {
+        return u - 37u16
+    }
+    if u == 0x03CCu16 {
+        return 0x038Cu16
+    }
+    if u >= 0x03CDu16 && u <= 0x03CEu16 {
+        return u - 63u16
+    }
+    if u >= 0x0430u16 && u <= 0x044Fu16 {
+        return u - 32u16
+    }
+    if u >= 0x0450u16 && u <= 0x045Fu16 {
+        return u - 80u16
+    }
+    if u >= 0x0561u16 && u <= 0x0586u16 {
+        return u - 48u16
+    }
+    if u >= 0xFF41u16 && u <= 0xFF5Au16 {
+        return u - 32u16
+    }
+    u
+}
+
+/// Compare two raw UTF-16LE directory entry names (without NUL) in MS-CFB shortlex order:
+/// shorter length comes first, then lexicographical comparison of uppercased UTF-16 units.
+pub fn cfb_compare_names_utf16le(a: [u8], b: [u8]) -> i32 {
+    let al: u64 = a.len()
+    let bl: u64 = b.len()
+    if al < bl {
+        return -1i32
+    }
+    if al > bl {
+        return 1i32
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < al {
+        let au: u16 = cfb_upper_u16(a[i].to_u16() | (a[i + 1u64].to_u16() << 8u16))
+        let bu: u16 = cfb_upper_u16(b[i].to_u16() | (b[i + 1u64].to_u16() << 8u16))
+        if au < bu {
+            return -1i32
+        }
+        if au > bu {
+            return 1i32
+        }
+        i += 2u64
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Header & Sector Resolution (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Parse a 512-byte MS-CFB v3 or v4 header from `data`.
+pub fn CfbHeader.parse(data: [u8]) -> CfbHeader fails { MsiError } {
+    if data.len() < CFB_HEADER_LEN {
+        fail .Truncated { needed: CFB_HEADER_LEN, available: data.len() }
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if data[i] != CFB_MAGIC[i] {
+            fail .InvalidCfbMagic
+        }
+        i += 1u64
+    }
+    let minor_version: u16 = read_u16_le(data, 24u64)?
+    let major_version: u16 = read_u16_le(data, 26u64)?
+    let bom: u16 = read_u16_le(data, 28u64)?
+    if bom != 0xFFFEu16 {
+        fail .InvalidByteOrder { found: bom }
+    }
+    let sector_shift: u16 = read_u16_le(data, 30u64)?
+    let sector_len: u64 = if major_version == 3u16 {
+        if sector_shift != 9u16 {
+            fail .InvalidSectorShift { shift: sector_shift }
+        }
+        512u64
+    } else if major_version == 4u16 {
+        if sector_shift != 12u16 {
+            fail .InvalidSectorShift { shift: sector_shift }
+        }
+        4096u64
+    } else {
+        fail .UnsupportedCfbVersion { major: major_version }
+    }
+    let mini_shift: u16 = read_u16_le(data, 32u64)?
+    if mini_shift != CFB_MINI_SECTOR_SHIFT {
+        fail .InvalidMiniSectorShift { shift: mini_shift }
+    }
+    let num_dir_sectors: u32 = read_u32_le(data, 40u64)?
+    let num_fat_sectors: u32 = read_u32_le(data, 44u64)?
+    let first_dir_sector: u32 = read_u32_le(data, 48u64)?
+    let mini_stream_cutoff: u32 = read_u32_le(data, 56u64)?
+    if mini_stream_cutoff != CFB_MINI_STREAM_CUTOFF {
+        fail .InvalidMiniStreamCutoff { cutoff: mini_stream_cutoff }
+    }
+    let first_minifat_sector: u32 = read_u32_le(data, 60u64)?
+    let num_minifat_sectors: u32 = read_u32_le(data, 64u64)?
+    let first_difat_sector: u32 = read_u32_le(data, 68u64)?
+    let num_difat_sectors: u32 = read_u32_le(data, 72u64)?
+
+    CfbHeader {
+        major_version,
+        minor_version,
+        sector_shift,
+        sector_len,
+        num_dir_sectors,
+        num_fat_sectors,
+        first_dir_sector,
+        first_minifat_sector,
+        num_minifat_sectors,
+        first_difat_sector,
+        num_difat_sectors,
+        mini_stream_cutoff,
+    }
+}
+
+/// Byte offset of regular sector `sector_id` inside the compound file.
+@inline(always)
+pub fn CfbView.sector_offset(v: CfbView, sector_id: u32) -> u64 fails { MsiError } {
+    if sector_id > CFB_MAX_REG_SECT {
+        fail .InvalidSector { sector: sector_id }
+    }
+    let off: u64 = checked_mul_u64(sector_id.to_u64() + 1u64, v.header.sector_len)?
+    require_range(v.data.len(), off, v.header.sector_len)?
+    off
+}
+
+/// Resolve FAT sector ID at index `fat_idx` (`0..num_fat_sectors`) via header + DIFAT chain.
+pub fn CfbView.fat_sector_id(v: CfbView, fat_idx: u64) -> u32 fails { MsiError } {
+    if fat_idx >= v.header.num_fat_sectors.to_u64() {
+        fail .InvalidSector { sector: fat_idx.to_u32() }
+    }
+    if fat_idx < CFB_HEADER_DIFAT_COUNT {
+        let sid: u32 = read_u32_le(v.data, 76u64 + fat_idx * 4u64)?
+        if sid > CFB_MAX_REG_SECT {
+            fail .InvalidSector { sector: sid }
+        }
+        return sid
+    }
+    let entries_per_difat: u64 = (v.header.sector_len >> 2u64) - 1u64
+    let rem: u64 = fat_idx - CFB_HEADER_DIFAT_COUNT
+    let hop_target: u64 = rem / entries_per_difat
+    let slot: u64 = rem % entries_per_difat
+    if hop_target >= v.header.num_difat_sectors.to_u64() {
+        fail .InvalidSector { sector: fat_idx.to_u32() }
+    }
+    let cur: u32 = v.header.first_difat_sector
+    let hop: u64 = 0u64
+    while hop < hop_target {
+        if cur > CFB_MAX_REG_SECT {
+            fail .InvalidSector { sector: cur }
+        }
+        let off: u64 = v.sector_offset(cur)?
+        let next: u32 = read_u32_le(v.data, off + entries_per_difat * 4u64)?
+        if next == cur {
+            fail .FatCycle { sector: cur }
+        }
+        cur = next
+        hop += 1u64
+    }
+    let off: u64 = v.sector_offset(cur)?
+    let sid: u32 = read_u32_le(v.data, off + slot * 4u64)?
+    if sid > CFB_MAX_REG_SECT {
+        fail .InvalidSector { sector: sid }
+    }
+    sid
+}
+
+/// Read the next sector pointer for `sector_id` from the FAT.
+@inline
+pub fn CfbView.fat_next(v: CfbView, sector_id: u32) -> u32 fails { MsiError } {
+    if sector_id > CFB_MAX_REG_SECT {
+        fail .InvalidSector { sector: sector_id }
+    }
+    let per_sec: u64 = v.header.sector_len >> 2u64
+    let fat_idx: u64 = sector_id.to_u64() / per_sec
+    let slot: u64 = sector_id.to_u64() % per_sec
+    let fat_sec: u32 = v.fat_sector_id(fat_idx)?
+    let off: u64 = v.sector_offset(fat_sec)?
+    read_u32_le(v.data, off + slot * 4u64)?
+}
+
+/// Advance `steps` hops along a FAT chain starting at `start_sector`.
+pub fn CfbView.fat_advance(v: CfbView, start_sector: u32, steps: u64) -> u32 fails { MsiError } {
+    if steps > v.limits.max_fat_chain_steps {
+        fail .LimitsExceeded
+    }
+    let cur: u32 = start_sector
+    let i: u64 = 0u64
+    while i < steps {
+        if cur > CFB_MAX_REG_SECT {
+            fail .InvalidSector { sector: cur }
+        }
+        let next: u32 = v.fat_next(cur)?
+        if next == cur {
+            fail .FatCycle { sector: cur }
+        }
+        cur = next
+        i += 1u64
+    }
+    if cur > CFB_MAX_REG_SECT {
+        fail .InvalidSector { sector: cur }
+    }
+    cur
+}
+
+/// Read the next mini-sector pointer for `mini_sector_id` from the MiniFAT.
+pub fn CfbView.minifat_next(v: CfbView, mini_sector_id: u32) -> u32 fails { MsiError } {
+    if mini_sector_id > CFB_MAX_REG_SECT {
+        fail .InvalidSector { sector: mini_sector_id }
+    }
+    if v.header.first_minifat_sector > CFB_MAX_REG_SECT || v.header.num_minifat_sectors == 0u32 {
+        fail .InvalidSector { sector: mini_sector_id }
+    }
+    let per_sec: u64 = v.header.sector_len >> 2u64
+    let mf_idx: u64 = mini_sector_id.to_u64() / per_sec
+    let slot: u64 = mini_sector_id.to_u64() % per_sec
+    if mf_idx >= v.header.num_minifat_sectors.to_u64() {
+        fail .InvalidSector { sector: mini_sector_id }
+    }
+    let mf_sec: u32 = v.fat_advance(v.header.first_minifat_sector, mf_idx)?
+    let off: u64 = v.sector_offset(mf_sec)?
+    read_u32_le(v.data, off + slot * 4u64)?
+}
+
+/// Byte offset inside the file for mini-sector `mini_sector_id` inside the Root MiniStream.
+pub fn CfbView.mini_sector_offset(v: CfbView, mini_sector_id: u32) -> u64 fails { MsiError } {
+    if mini_sector_id > CFB_MAX_REG_SECT {
+        fail .InvalidSector { sector: mini_sector_id }
+    }
+    let byte_in_mini: u64 = checked_mul_u64(mini_sector_id.to_u64(), CFB_MINI_SECTOR_LEN)?
+    if checked_add_u64(byte_in_mini, CFB_MINI_SECTOR_LEN)? > checked_add_u64(v.root.stream_len, CFB_MINI_SECTOR_LEN)? {
+        fail .InvalidSector { sector: mini_sector_id }
+    }
+    let sec_hop: u64 = byte_in_mini / v.header.sector_len
+    let in_sec: u64 = byte_in_mini % v.header.sector_len
+    let reg_sec: u32 = v.fat_advance(v.root.start_sector, sec_hop)?
+    let base: u64 = v.sector_offset(reg_sec)?
+    checked_add_u64(base, in_sec)?
+}
+
+/// Parse a 128-byte directory entry at `entry_id`.
+pub fn CfbView.read_dir_entry(v: CfbView, entry_id: u32) -> CfbDirEntry fails { MsiError } {
+    if entry_id > CFB_MAX_REG_SECT || entry_id.to_u64() >= v.limits.max_dir_entries {
+        fail .InvalidDirEntry { entry_id }
+    }
+    let per_sec: u64 = v.header.sector_len / CFB_DIR_ENTRY_LEN
+    let sec_hop: u64 = entry_id.to_u64() / per_sec
+    let in_sec: u64 = entry_id.to_u64() % per_sec
+    let dir_sec: u32 = v.fat_advance(v.header.first_dir_sector, sec_hop)?
+    let off: u64 = v.sector_offset(dir_sec)? + in_sec * CFB_DIR_ENTRY_LEN
+    parse_dir_entry_at(v.data, off, entry_id, v.header.major_version)?
+}
+
+priv fn parse_dir_entry_at(
+    data: [u8],
+    off: u64,
+    entry_id: u32,
+    major_version: u16,
+) -> CfbDirEntry fails { MsiError } {
+    require_range(data.len(), off, CFB_DIR_ENTRY_LEN)?
+    let name_len_raw: u16 = read_u16_le(data, off + 64u64)?
+    let obj_type: u8 = data[off + 66u64]
+    let color: u8 = data[off + 67u64]
+    if obj_type != CFB_OBJ_UNKNOWN
+        && obj_type != CFB_OBJ_STORAGE
+        && obj_type != CFB_OBJ_STREAM
+        && obj_type != CFB_OBJ_ROOT
+    {
+        fail .InvalidDirEntry { entry_id }
+    }
+    if obj_type != CFB_OBJ_UNKNOWN && color != CFB_COLOR_RED && color != CFB_COLOR_BLACK {
+        fail .InvalidDirEntry { entry_id }
+    }
+    let name_utf16: [u8; 64] = [0u8; 64]
+    let name_utf16_bytes: u64 = 0u64
+    if obj_type != CFB_OBJ_UNKNOWN {
+        if name_len_raw > 64u16 || (name_len_raw & 1u16) != 0u16 {
+            fail .InvalidDirEntry { entry_id }
+        }
+        name_utf16_bytes = if name_len_raw >= 2u16 {
+            (name_len_raw - 2u16).to_u64()
+        } else {
+            0u64
+        }
+        let i: u64 = 0u64
+        while i < name_utf16_bytes {
+            name_utf16[i] = data[off + i]
+            i += 1u64
+        }
+    }
+    let left_sibling: u32 = read_u32_le(data, off + 68u64)?
+    let right_sibling: u32 = read_u32_le(data, off + 72u64)?
+    let child: u32 = read_u32_le(data, off + 76u64)?
+    let clsid: [u8; 16] = [0u8; 16]
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        clsid[ci] = data[off + 80u64 + ci]
+        ci += 1u64
+    }
+    let start_sector: u32 = read_u32_le(data, off + 116u64)?
+    let stream_len_raw: u64 = read_u64_le(data, off + 120u64)?
+    let stream_len: u64 = if major_version == 3u16 {
+        stream_len_raw & 0xFFFF_FFFFu64
+    } else {
+        stream_len_raw
+    }
+    CfbDirEntry {
+        id: entry_id,
+        name_utf16,
+        name_utf16_bytes,
+        obj_type,
+        color,
+        left_sibling,
+        right_sibling,
+        child,
+        clsid,
+        start_sector,
+        stream_len,
+    }
+}
+
+/// Open an MS-CFB v3 or v4 byte slice with default anti-DoS limits (`0` heap allocations).
+pub fn CfbView.open(data: [u8]) -> CfbView fails { MsiError } {
+    CfbView.open_with_limits(data, MsiLimits.default_limits())?
+}
+
+/// Open an MS-CFB v3 or v4 byte slice with explicit `MsiLimits` (`0` heap allocations).
+pub fn CfbView.open_with_limits(data: [u8], limits: MsiLimits) -> CfbView fails { MsiError } {
+    let header: CfbHeader = CfbHeader.parse(data)?
+    if header.first_dir_sector > CFB_MAX_REG_SECT {
+        fail .InvalidSector { sector: header.first_dir_sector }
+    }
+    let dir0_off: u64 = checked_mul_u64(header.first_dir_sector.to_u64() + 1u64, header.sector_len)?
+    let root: CfbDirEntry = parse_dir_entry_at(data, dir0_off, 0u32, header.major_version)?
+    if root.obj_type != CFB_OBJ_ROOT {
+        fail .InvalidDirEntry { entry_id: 0u32 }
+    }
+    CfbView { data, header, root, limits }
+}
+
+/// Look up a direct child of the Root Storage by its raw UTF-16LE name (O(log N) BST search,
+/// `0` heap allocations).
+pub fn CfbView.find_root_child_utf16le(
+    v: CfbView,
+    target_utf16le: [u8],
+) -> Option<CfbDirEntry> fails { MsiError } {
+    let cur: u32 = v.root.child
+    let steps: u64 = 0u64
+    let max_steps: u64 = 128u64
+    while cur != CFB_NO_STREAM {
+        if steps >= max_steps {
+            fail .DirCycle { entry_id: cur }
+        }
+        steps += 1u64
+        let entry: CfbDirEntry = v.read_dir_entry(cur)?
+        if entry.obj_type == CFB_OBJ_UNKNOWN {
+            return .None
+        }
+        let cmp: i32 = cfb_compare_names_utf16le(
+            target_utf16le,
+            entry.name_utf16[0u64..entry.name_utf16_bytes],
+        )
+        if cmp == 0i32 {
+            return .Some(entry)
+        } else if cmp < 0i32 {
+            cur = entry.left_sibling
+        } else {
+            cur = entry.right_sibling
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc In-Order Root Children Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation in-order iterator over direct children of the CFB Root Storage.
+@derive(Copy)
+pub struct CfbRootChildIter {
+    priv stack: [u32; 64]
+    priv sp: u64
+    priv visited: u64
+}
+
+/// Begin iterating direct children of the Root Storage in MS-CFB BST order.
+pub fn CfbRootChildIter.new(v: CfbView) -> CfbRootChildIter fails { MsiError } {
+    let it: CfbRootChildIter = CfbRootChildIter {
+        stack: [0u32; 64],
+        sp: 0u64,
+        visited: 0u64,
+    }
+    it.push_left_spine(v, v.root.child)?
+    it
+}
+
+priv fn CfbRootChildIter.push_left_spine(
+    mut it: CfbRootChildIter,
+    v: CfbView,
+    start_id: u32,
+) -> () fails { MsiError } {
+    let cur: u32 = start_id
+    while cur != CFB_NO_STREAM {
+        if it.sp >= 64u64 {
+            fail .DirCycle { entry_id: cur }
+        }
+        it.stack[it.sp] = cur
+        it.sp += 1u64
+        let e: CfbDirEntry = v.read_dir_entry(cur)?
+        if e.obj_type == CFB_OBJ_UNKNOWN {
+            fail .InvalidDirEntry { entry_id: cur }
+        }
+        cur = e.left_sibling
+    }
+    ()
+}
+
+/// Return the next direct child `CfbDirEntry` of the Root Storage, or `.None`.
+pub fn CfbRootChildIter.next(
+    mut it: CfbRootChildIter,
+    v: CfbView,
+) -> Option<CfbDirEntry> fails { MsiError } {
+    if it.sp == 0u64 {
+        return .None
+    }
+    it.sp -= 1u64
+    let eid: u32 = it.stack[it.sp]
+    it.visited += 1u64
+    if it.visited > v.limits.max_dir_entries {
+        fail .DirCycle { entry_id: eid }
+    }
+    let e: CfbDirEntry = v.read_dir_entry(eid)?
+    if e.right_sibling != CFB_NO_STREAM {
+        it.push_left_spine(v, e.right_sibling)?
+    }
+    .Some(e)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Indexed Stream Map (`CfbStreamMap`)
+// ---------------------------------------------------------------------------
+
+/// Cached sector chain for O(1) random-access / zero-copy reads on any CFB stream.
+///
+/// Stores up to `256` unit offsets inline (`1` KiB stack: regular sector IDs or mini-sector
+/// `file_offset >> 6`, covering up to `128 KiB` v3 / `1 MiB` v4 streams without any FAT walk
+/// after open), falling back transparently to FAT/MiniFAT traversal for longer chains.
+@derive(Copy)
+pub struct CfbStreamMap {
+    pub is_mini: bool
+    pub stream_len: u64
+    pub start_sector: u32
+    pub unit_len: u64
+    pub unit_shift: u64
+    pub cached_count: u64
+    pub cached_units: [u32; 256]
+}
+
+/// Create an empty `CfbStreamMap` representing a 0-byte or absent stream.
+pub fn CfbStreamMap.empty() -> CfbStreamMap {
+    CfbStreamMap {
+        is_mini: false,
+        stream_len: 0u64,
+        start_sector: CFB_ENDOFCHAIN,
+        unit_len: 512u64,
+        unit_shift: 9u64,
+        cached_count: 0u64,
+        cached_units: [0u32; 256],
+    }
+}
+
+/// Build an O(1) sector offset table for `entry` with `0` heap allocations and cycle detection.
+pub fn CfbStreamMap.from_entry(v: CfbView, entry: CfbDirEntry) -> CfbStreamMap fails { MsiError } {
+    if entry.stream_len == 0u64 {
+        return CfbStreamMap.empty()
+    }
+    if entry.stream_len > v.limits.max_stream_bytes {
+        fail .LimitsExceeded
+    }
+    let is_mini: bool = entry.obj_type == CFB_OBJ_STREAM
+        && entry.stream_len < v.header.mini_stream_cutoff.to_u64()
+    let unit_len: u64 = if is_mini { CFB_MINI_SECTOR_LEN } else { v.header.sector_len }
+    let unit_shift: u64 = if is_mini { 6u64 } else { v.header.sector_shift.to_u64() }
+    let needed_units: u64 = (entry.stream_len + unit_len - 1u64) >> unit_shift
+    if needed_units > v.limits.max_fat_chain_steps {
+        fail .LimitsExceeded
+    }
+    let cached_units: [u32; 256] = [0u32; 256]
+    let cached: u64 = 0u64
+    let cur: u32 = entry.start_sector
+    // Brent's cycle detector while walking the stream chain.
+    let power: u64 = 1u64
+    let lam: u64 = 0u64
+    let tortoise: u32 = cur
+
+    let idx: u64 = 0u64
+    while idx < needed_units {
+        if cur > CFB_MAX_REG_SECT {
+            fail .InvalidSector { sector: cur }
+        }
+        if idx < CFB_STREAM_MAP_INLINE {
+            if is_mini {
+                let foff: u64 = v.mini_sector_offset(cur)?
+                require_range(v.data.len(), foff, unit_len)?
+                cached_units[idx] = (foff >> 6u64).to_u32()
+            } else {
+                let foff: u64 = v.sector_offset(cur)?
+                require_range(v.data.len(), foff, unit_len)?
+                cached_units[idx] = cur
+            }
+            cached = idx + 1u64
+        }
+        let next: u32 = if is_mini {
+            v.minifat_next(cur)?
+        } else {
+            v.fat_next(cur)?
+        }
+        idx += 1u64
+        if idx < needed_units {
+            if next == tortoise {
+                fail .FatCycle { sector: next }
+            }
+            lam += 1u64
+            if lam == power {
+                tortoise = next
+                power = power << 1u64
+                lam = 0u64
+            }
+        }
+        cur = next
+    }
+    CfbStreamMap {
+        is_mini,
+        stream_len: entry.stream_len,
+        start_sector: entry.start_sector,
+        unit_len,
+        unit_shift,
+        cached_count: cached,
+        cached_units,
+    }
+}
+
+/// Resolve the file byte offset for stream unit index `unit_idx` (`0` heap allocations).
+@inline
+pub fn CfbStreamMap.unit_file_offset(m: CfbStreamMap, v: CfbView, unit_idx: u64) -> u64 fails { MsiError } {
+    if unit_idx < m.cached_count {
+        let u: u64 = m.cached_units[unit_idx].to_u64()
+        return if m.is_mini {
+            u << 6u64
+        } else {
+            (u + 1u64) << m.unit_shift
+        }
+    }
+    if m.is_mini {
+        let cur: u32 = m.start_sector
+        let i: u64 = 0u64
+        while i < unit_idx {
+            cur = v.minifat_next(cur)?
+            i += 1u64
+        }
+        v.mini_sector_offset(cur)?
+    } else {
+        let sec: u32 = v.fat_advance(m.start_sector, unit_idx)?
+        v.sector_offset(sec)?
+    }
+}
+
+/// Zero-copy slice when `[off .. off + len)` lies entirely within a single CFB sector/mini-sector;
+/// returns `.None` if the range crosses a sector boundary (caller should use `read_exact_at`).
+@inline
+pub fn CfbStreamMap.contiguous_slice(
+    m: CfbStreamMap,
+    v: CfbView,
+    off: u64,
+    len: u64,
+) -> Option<[u8]> fails { MsiError } {
+    let end: u64 = checked_add_u64(off, len)?
+    if end > m.stream_len {
+        fail .Truncated { needed: end, available: m.stream_len }
+    }
+    if len == 0u64 {
+        return .Some(v.data[0u64..0u64])
+    }
+    let unit_mask: u64 = m.unit_len - 1u64
+    let in_unit: u64 = off & unit_mask
+    if in_unit + len <= m.unit_len {
+        let unit_idx: u64 = off >> m.unit_shift
+        let foff: u64 = m.unit_file_offset(v, unit_idx)? + in_unit
+        return .Some(v.data[foff..(foff + len)])
+    }
+    .None
+}
+
+/// Copy `dst.len()` bytes starting at stream byte offset `off` into `dst` (`0` heap allocations).
+pub fn CfbStreamMap.read_exact_at(
+    m: CfbStreamMap,
+    v: CfbView,
+    off: u64,
+    mut dst: [u8],
+) -> () fails { MsiError } {
+    let len: u64 = dst.len()
+    let end: u64 = checked_add_u64(off, len)?
+    if end > m.stream_len {
+        fail .Truncated { needed: end, available: m.stream_len }
+    }
+    let done: u64 = 0u64
+    let cur_off: u64 = off
+    let unit_mask: u64 = m.unit_len - 1u64
+    while done < len {
+        let unit_idx: u64 = cur_off >> m.unit_shift
+        let in_unit: u64 = cur_off & unit_mask
+        let avail_in_unit: u64 = m.unit_len - in_unit
+        let rem: u64 = len - done
+        let take: u64 = if rem < avail_in_unit { rem } else { avail_in_unit }
+        let foff: u64 = m.unit_file_offset(v, unit_idx)? + in_unit
+        let j: u64 = 0u64
+        while j < take {
+            dst[done + j] = v.data[foff + j]
+            j += 1u64
+        }
+        done += take
+        cur_off += take
+    }
+    ()
+}
+
+/// Read little-endian `u16` from stream at byte offset `off` (`0` heap allocations).
+@inline
+pub fn CfbStreamMap.read_u16_le_at(m: CfbStreamMap, v: CfbView, off: u64) -> u16 fails { MsiError } {
+    if m.contiguous_slice(v, off, 2u64)? is .Some(s) {
+        return s[0u64].to_u16() | (s[1u64].to_u16() << 8u16)
+    }
+    let tmp: [u8; 2] = [0u8; 2]
+    m.read_exact_at(v, off, mut tmp)?
+    tmp[0u64].to_u16() | (tmp[1u64].to_u16() << 8u16)
+}
+
+/// Read little-endian `u32` from stream at byte offset `off` (`0` heap allocations).
+@inline
+pub fn CfbStreamMap.read_u32_le_at(m: CfbStreamMap, v: CfbView, off: u64) -> u32 fails { MsiError } {
+    if m.contiguous_slice(v, off, 4u64)? is .Some(s) {
+        return s[0u64].to_u32()
+            | (s[1u64].to_u32() << 8u32)
+            | (s[2u64].to_u32() << 16u32)
+            | (s[3u64].to_u32() << 24u32)
+    }
+    let tmp: [u8; 4] = [0u8; 4]
+    m.read_exact_at(v, off, mut tmp)?
+    tmp[0u64].to_u32()
+        | (tmp[1u64].to_u32() << 8u32)
+        | (tmp[2u64].to_u32() << 16u32)
+        | (tmp[3u64].to_u32() << 24u32)
+}
+
+/// Read little-endian 24-bit unsigned integer (`3` bytes) from stream at `off` (`0` heap allocs).
+@inline
+pub fn CfbStreamMap.read_u24_le_at(m: CfbStreamMap, v: CfbView, off: u64) -> u32 fails { MsiError } {
+    if m.contiguous_slice(v, off, 3u64)? is .Some(s) {
+        return s[0u64].to_u32()
+            | (s[1u64].to_u32() << 8u32)
+            | (s[2u64].to_u32() << 16u32)
+    }
+    let tmp: [u8; 3] = [0u8; 3]
+    m.read_exact_at(v, off, mut tmp)?
+    tmp[0u64].to_u32() | (tmp[1u64].to_u32() << 8u32) | (tmp[2u64].to_u32() << 16u32)
+}
+
+/// Read an entire CFB stream into a newly allocated `Vec<u8>`.
+pub fn CfbView.read_stream_vec(v: CfbView, entry: CfbDirEntry) -> Vec<u8> fails { MsiError } {
+    if entry.stream_len > v.limits.max_stream_bytes {
+        fail .LimitsExceeded
+    }
+    let out: Vec<u8> = Vec.filled<u8>(entry.stream_len, 0u8)
+    if entry.stream_len == 0u64 {
+        return out
+    }
+    let m: CfbStreamMap = CfbStreamMap.from_entry(v, entry)?
+    m.read_exact_at(v, 0u64, mut out.slice_mut(0u64, entry.stream_len))?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Canonical MS-CFB v3 Writer (`CfbBuilder`)
+// ---------------------------------------------------------------------------
+
+priv struct CfbWriteStream {
+    priv name_utf16: [u8; 64]
+    priv name_utf16_bytes: u64
+    priv data: Vec<u8>
+    priv start_sector: u32
+    priv left_sibling: u32
+    priv right_sibling: u32
+    priv color: u8
+}
+
+/// Canonical MS-CFB Version 3 (512-byte sector) compound file builder for `.msi`/`.msm`/`.msp`.
+pub struct CfbBuilder {
+    priv root_clsid: [u8; 16]
+    priv streams: Vec<CfbWriteStream>
+}
+
+/// Create a new MS-CFB v3 builder with the given 16-byte Root Storage CLSID.
+pub fn CfbBuilder.new(root_clsid: [u8; 16]) -> CfbBuilder {
+    CfbBuilder {
+        root_clsid,
+        streams: Vec.new<CfbWriteStream>(),
+    }
+}
+
+/// Add or replace a root-level stream with raw UTF-16LE name bytes (excluding NUL, `<= 62` B).
+pub fn CfbBuilder.put_stream_utf16le(
+    mut b: CfbBuilder,
+    name_utf16le: [u8],
+    move payload: Vec<u8>,
+) -> () fails { MsiError } {
+    let n: u64 = name_utf16le.len()
+    if n == 0u64 || n > 62u64 || (n & 1u64) != 0u64 {
+        fail .InvalidStreamName
+    }
+    let name_buf: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < n {
+        name_buf[i] = name_utf16le[i]
+        i += 1u64
+    }
+    // Replace existing stream if name matches (case-insensitive MS-CFB match).
+    let k: u64 = 0u64
+    let cnt: u64 = b.streams.len()
+    while k < cnt {
+        let nl: u64 = b.streams[k].name_utf16_bytes
+        if cfb_compare_names_utf16le(b.streams[k].name_utf16[0u64..nl], name_utf16le) == 0i32 {
+            b.streams[k].data = move payload
+            return ()
+        }
+        k += 1u64
+    }
+    b.streams.push(CfbWriteStream {
+        name_utf16: name_buf,
+        name_utf16_bytes: n,
+        data: move payload,
+        start_sector: CFB_ENDOFCHAIN,
+        left_sibling: CFB_NO_STREAM,
+        right_sibling: CFB_NO_STREAM,
+        color: CFB_COLOR_BLACK,
+    })
+    ()
+}
+
+priv fn cfb_bst_max_depth(count: u64) -> u64 {
+    if count <= 1u64 {
+        return 0u64
+    }
+    let mid: u64 = count / 2u64
+    let ld: u64 = cfb_bst_max_depth(mid)
+    let rd: u64 = cfb_bst_max_depth(count - mid - 1u64)
+    1u64 + (if ld > rd { ld } else { rd })
+}
+
+priv fn cfb_build_rbtree(
+    mut streams: Vec<CfbWriteStream>,
+    lo: u64,
+    hi: u64,
+    depth: u64,
+    max_depth: u64,
+) -> u32 {
+    if lo >= hi {
+        return CFB_NO_STREAM
+    }
+    let mid: u64 = lo + (hi - lo) / 2u64
+    let left_id: u32 = cfb_build_rbtree(mut streams, lo, mid, depth + 1u64, max_depth)
+    let right_id: u32 = cfb_build_rbtree(mut streams, mid + 1u64, hi, depth + 1u64, max_depth)
+    streams[mid].left_sibling = left_id
+    streams[mid].right_sibling = right_id
+    streams[mid].color = if max_depth > 0u64 && depth == max_depth {
+        CFB_COLOR_RED
+    } else {
+        CFB_COLOR_BLACK
+    }
+    // Directory entry ID is `mid + 1` (ID 0 is Root Storage).
+    (mid + 1u64).to_u32()
+}
+
+priv fn write_dir_entry_bytes(
+    mut buf: [u8],
+    off: u64,
+    name_utf16: [u8],
+    obj_type: u8,
+    color: u8,
+    left_sib: u32,
+    right_sib: u32,
+    child: u32,
+    clsid: [u8; 16],
+    start_sector: u32,
+    stream_len: u64,
+) -> () fails { MsiError } {
+    let nl: u64 = name_utf16.len()
+    let i: u64 = 0u64
+    while i < nl {
+        buf[off + i] = name_utf16[i]
+        i += 1u64
+    }
+    // NUL terminator already zeroed; name length includes NUL UTF-16 unit.
+    write_u16_le(mut buf, off + 64u64, (nl + 2u64).to_u16())?
+    buf[off + 66u64] = obj_type
+    buf[off + 67u64] = color
+    write_u32_le(mut buf, off + 68u64, left_sib)?
+    write_u32_le(mut buf, off + 72u64, right_sib)?
+    write_u32_le(mut buf, off + 76u64, child)?
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        buf[off + 80u64 + ci] = clsid[ci]
+        ci += 1u64
+    }
+    write_u32_le(mut buf, off + 116u64, start_sector)?
+    write_u64_le(mut buf, off + 120u64, stream_len)?
+    ()
+}
+
+/// Finalize and encode the canonical MS-CFB v3 binary image (`512`-byte sectors).
+pub fn CfbBuilder.build(mut b: CfbBuilder) -> Vec<u8> fails { MsiError } {
+    let streams: Vec<CfbWriteStream> = std.mem.replace(mut b.streams, Vec.new<CfbWriteStream>())
+    cfb_build_sorted(b.root_clsid, move streams)?
+}
+
+priv fn cfb_build_sorted(
+    root_clsid: [u8; 16],
+    move raw_streams: Vec<CfbWriteStream>,
+) -> Vec<u8> fails { MsiError } {
+    let count: u64 = raw_streams.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    let oi: u64 = 0u64
+    while oi < count {
+        order.push(oi)
+        oi += 1u64
+    }
+    // Insertion sort indices by MS-CFB shortlex UTF-16LE name order.
+    let i: u64 = 1u64
+    while i < count {
+        let key: u64 = order[i]
+        let key_len: u64 = raw_streams[key].name_utf16_bytes
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: u64 = order[j - 1u64]
+            let prev_len: u64 = raw_streams[prev].name_utf16_bytes
+            let cmp: i32 = cfb_compare_names_utf16le(
+                raw_streams[prev].name_utf16[0u64..prev_len],
+                raw_streams[key].name_utf16[0u64..key_len],
+            )
+            if cmp <= 0i32 {
+                break
+            }
+            order[j] = prev
+            j -= 1u64
+        }
+        order[j] = key
+        i += 1u64
+    }
+
+    // Materialize sorted stream list via Option slots so each Vec<u8> is moved once.
+    let slots: Vec<Option<CfbWriteStream>> = Vec.with_capacity<Option<CfbWriteStream>>(count)
+    for st in move raw_streams {
+        slots.push(.Some(move st))
+    }
+    let streams: Vec<CfbWriteStream> = Vec.with_capacity<CfbWriteStream>(count)
+    let k: u64 = 0u64
+    while k < count {
+        let idx: u64 = order[k]
+        let item: Option<CfbWriteStream> = std.Vec.replace(mut slots, idx, .None) catch {
+            std.NotFound => fail .InvalidWriterInput
+        }
+        if item is .Some(st) {
+            streams.push(move st)
+        }
+        k += 1u64
+    }
+
+    // Build balanced Red-Black BST for root children.
+    let max_d: u64 = cfb_bst_max_depth(count)
+    let root_child: u32 = cfb_build_rbtree(mut streams, 0u64, count, 0u64, max_d)
+
+    // 1. Pack all mini-streams (< 4096 B, > 0 B) into MiniStream + MiniFAT.
+    let minifat: Vec<u32> = Vec.new<u32>()
+    let mini_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let si: u64 = 0u64
+    while si < count {
+        let slen: u64 = streams[si].data.len()
+        if slen > 0u64 && slen < CFB_MINI_STREAM_CUTOFF.to_u64() {
+            let start_ms: u32 = minifat.len().to_u32()
+            streams[si].start_sector = start_ms
+            let n_ms: u64 = (slen + 63u64) >> 6u64
+            let m: u64 = 0u64
+            while m < n_ms {
+                let next_ms: u32 = if m + 1u64 < n_ms {
+                    (start_ms.to_u64() + m + 1u64).to_u32()
+                } else {
+                    CFB_ENDOFCHAIN
+                }
+                minifat.push(next_ms)
+                m += 1u64
+            }
+            mini_data.push_bytes(streams[si].data.view_of())
+            let pad: u64 = (n_ms << 6u64) - slen
+            let p: u64 = 0u64
+            while p < pad {
+                mini_data.push_byte(0u8)
+                p += 1u64
+            }
+        }
+        si += 1u64
+    }
+
+    // 2. Plan regular sector allocation:
+    //    [Directory sectors] [MiniFAT sectors] [MiniStream sectors] [Regular streams] [FAT] [DIFAT]
+    let total_entries: u64 = 1u64 + count
+    let num_dir_secs: u64 = (total_entries + 3u64) / 4u64
+    let num_minifat_secs: u64 = if minifat.is_empty() {
+        0u64
+    } else {
+        (minifat.len() + 127u64) / 128u64
+    }
+    let mini_stream_len: u64 = mini_data.len()
+    let num_ministream_secs: u64 = if mini_stream_len == 0u64 {
+        0u64
+    } else {
+        (mini_stream_len + 511u64) / 512u64
+    }
+
+    let fat: Vec<u32> = Vec.new<u32>()
+    let first_dir_sec: u32 = 0u32
+    let d: u64 = 0u64
+    while d < num_dir_secs {
+        fat.push(if d + 1u64 < num_dir_secs { (d + 1u64).to_u32() } else { CFB_ENDOFCHAIN })
+        d += 1u64
+    }
+
+    let first_minifat_sec: u32 = if num_minifat_secs == 0u64 {
+        CFB_ENDOFCHAIN
+    } else {
+        fat.len().to_u32()
+    }
+    let mf: u64 = 0u64
+    while mf < num_minifat_secs {
+        let cur: u64 = fat.len()
+        fat.push(if mf + 1u64 < num_minifat_secs { (cur + 1u64).to_u32() } else { CFB_ENDOFCHAIN })
+        mf += 1u64
+    }
+
+    let root_start_sec: u32 = if num_ministream_secs == 0u64 {
+        CFB_ENDOFCHAIN
+    } else {
+        fat.len().to_u32()
+    }
+    let ms: u64 = 0u64
+    while ms < num_ministream_secs {
+        let cur: u64 = fat.len()
+        fat.push(if ms + 1u64 < num_ministream_secs { (cur + 1u64).to_u32() } else { CFB_ENDOFCHAIN })
+        ms += 1u64
+    }
+
+    // Regular streams (>= 4096 bytes)
+    let ri: u64 = 0u64
+    while ri < count {
+        let slen: u64 = streams[ri].data.len()
+        if slen >= CFB_MINI_STREAM_CUTOFF.to_u64() {
+            let start_s: u32 = fat.len().to_u32()
+            streams[ri].start_sector = start_s
+            let n_sec: u64 = (slen + 511u64) >> 9u64
+            let s: u64 = 0u64
+            while s < n_sec {
+                let cur: u64 = fat.len()
+                fat.push(if s + 1u64 < n_sec { (cur + 1u64).to_u32() } else { CFB_ENDOFCHAIN })
+                s += 1u64
+            }
+        }
+        ri += 1u64
+    }
+
+    // Solve fixed-point for number of FAT + DIFAT sectors.
+    let base_secs: u64 = fat.len()
+    let num_fat_secs: u64 = 1u64
+    let num_difat_secs: u64 = 0u64
+    loop {
+        let total_secs: u64 = base_secs + num_fat_secs + num_difat_secs
+        let next_fat: u64 = (total_secs + 127u64) / 128u64
+        let next_difat: u64 = if next_fat <= CFB_HEADER_DIFAT_COUNT {
+            0u64
+        } else {
+            (next_fat - CFB_HEADER_DIFAT_COUNT + 126u64) / 127u64
+        }
+        if next_fat == num_fat_secs && next_difat == num_difat_secs {
+            break
+        }
+        num_fat_secs = next_fat
+        num_difat_secs = next_difat
+    }
+
+    let first_fat_sec: u32 = fat.len().to_u32()
+    let fi: u64 = 0u64
+    while fi < num_fat_secs {
+        fat.push(CFB_FATSECT)
+        fi += 1u64
+    }
+    let first_difat_sec: u32 = if num_difat_secs == 0u64 {
+        CFB_ENDOFCHAIN
+    } else {
+        fat.len().to_u32()
+    }
+    let di: u64 = 0u64
+    while di < num_difat_secs {
+        fat.push(CFB_DIFSECT)
+        di += 1u64
+    }
+
+    let total_secs: u64 = fat.len()
+    let file_size: u64 = (total_secs + 1u64) * 512u64
+    let out: Vec<u8> = Vec.filled<u8>(file_size, 0u8)
+
+    // 3. Write 512-byte MS-CFB v3 Header.
+    let mut_all: [u8] = out.slice_mut(0u64, file_size)
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        mut_all[mi] = CFB_MAGIC[mi]
+        mi += 1u64
+    }
+    write_u16_le(mut mut_all, 24u64, 0x003Eu16)?
+    write_u16_le(mut mut_all, 26u64, 3u16)?
+    write_u16_le(mut mut_all, 28u64, 0xFFFEu16)?
+    write_u16_le(mut mut_all, 30u64, 9u16)?
+    write_u16_le(mut mut_all, 32u64, 6u16)?
+    write_u32_le(mut mut_all, 40u64, 0u32)? // num_dir_sectors MUST be 0 in v3
+    write_u32_le(mut mut_all, 44u64, num_fat_secs.to_u32())?
+    write_u32_le(mut mut_all, 48u64, first_dir_sec)?
+    write_u32_le(mut mut_all, 52u64, 0u32)?
+    write_u32_le(mut mut_all, 56u64, CFB_MINI_STREAM_CUTOFF)?
+    write_u32_le(mut mut_all, 60u64, first_minifat_sec)?
+    write_u32_le(mut mut_all, 64u64, num_minifat_secs.to_u32())?
+    write_u32_le(mut mut_all, 68u64, first_difat_sec)?
+    write_u32_le(mut mut_all, 72u64, num_difat_secs.to_u32())?
+
+    let hdi: u64 = 0u64
+    while hdi < CFB_HEADER_DIFAT_COUNT {
+        let fsid: u32 = if hdi < num_fat_secs {
+            (first_fat_sec.to_u64() + hdi).to_u32()
+        } else {
+            CFB_FREESECT
+        }
+        write_u32_le(mut mut_all, 76u64 + hdi * 4u64, fsid)?
+        hdi += 1u64
+    }
+
+    // 4. Write Directory Entries starting at sector `first_dir_sec`.
+    let dir_base: u64 = (first_dir_sec.to_u64() + 1u64) * 512u64
+    let root_name_u16: [u8; 20] = [
+        82u8, 0u8, 111u8, 0u8, 111u8, 0u8, 116u8, 0u8, 32u8, 0u8,
+        69u8, 0u8, 110u8, 0u8, 116u8, 0u8, 114u8, 0u8, 121u8, 0u8,
+    ]
+    write_dir_entry_bytes(
+        mut mut_all,
+        dir_base,
+        root_name_u16,
+        CFB_OBJ_ROOT,
+        CFB_COLOR_BLACK,
+        CFB_NO_STREAM,
+        CFB_NO_STREAM,
+        root_child,
+        root_clsid,
+        root_start_sec,
+        mini_stream_len,
+    )?
+    let zero_clsid: [u8; 16] = [0u8; 16]
+    let ei: u64 = 0u64
+    while ei < count {
+        let eoff: u64 = dir_base + (ei + 1u64) * CFB_DIR_ENTRY_LEN
+        let nl: u64 = streams[ei].name_utf16_bytes
+        write_dir_entry_bytes(
+            mut mut_all,
+            eoff,
+            streams[ei].name_utf16[0u64..nl],
+            CFB_OBJ_STREAM,
+            streams[ei].color,
+            streams[ei].left_sibling,
+            streams[ei].right_sibling,
+            CFB_NO_STREAM,
+            zero_clsid,
+            streams[ei].start_sector,
+            streams[ei].data.len(),
+        )?
+        ei += 1u64
+    }
+    // Fill trailing unallocated directory slots with NO_STREAM in sibling/child fields (MS-CFB §2.6.3).
+    let dir_cap: u64 = num_dir_secs * 4u64
+    let pad_ei: u64 = 1u64 + count
+    while pad_ei < dir_cap {
+        let poff: u64 = dir_base + pad_ei * CFB_DIR_ENTRY_LEN
+        write_u32_le(mut mut_all, poff + 68u64, CFB_NO_STREAM)?
+        write_u32_le(mut mut_all, poff + 72u64, CFB_NO_STREAM)?
+        write_u32_le(mut mut_all, poff + 76u64, CFB_NO_STREAM)?
+        pad_ei += 1u64
+    }
+
+    // 5. Write MiniFAT sectors.
+    if num_minifat_secs > 0u64 {
+        let mf_base: u64 = (first_minifat_sec.to_u64() + 1u64) * 512u64
+        let total_mf_slots: u64 = num_minifat_secs * 128u64
+        let msi: u64 = 0u64
+        while msi < total_mf_slots {
+            let v: u32 = if msi < minifat.len() { minifat[msi] } else { CFB_FREESECT }
+            write_u32_le(mut mut_all, mf_base + msi * 4u64, v)?
+            msi += 1u64
+        }
+    }
+
+    // 6. Write MiniStream container sectors.
+    if mini_stream_len > 0u64 {
+        let ms_base: u64 = (root_start_sec.to_u64() + 1u64) * 512u64
+        let mview: [u8] = mini_data.view_of()
+        let mi2: u64 = 0u64
+        while mi2 < mini_stream_len {
+            mut_all[ms_base + mi2] = mview[mi2]
+            mi2 += 1u64
+        }
+    }
+
+    // 7. Write Regular Stream sectors (>= 4096 bytes).
+    let wi: u64 = 0u64
+    while wi < count {
+        let slen: u64 = streams[wi].data.len()
+        if slen >= CFB_MINI_STREAM_CUTOFF.to_u64() {
+            let sbase: u64 = (streams[wi].start_sector.to_u64() + 1u64) * 512u64
+            let sview: [u8] = streams[wi].data.view_of()
+            let bi: u64 = 0u64
+            while bi < slen {
+                mut_all[sbase + bi] = sview[bi]
+                bi += 1u64
+            }
+        }
+        wi += 1u64
+    }
+
+    // 8. Write FAT sectors.
+    let fat_base: u64 = (first_fat_sec.to_u64() + 1u64) * 512u64
+    let total_fat_slots: u64 = num_fat_secs * 128u64
+    let fsi: u64 = 0u64
+    while fsi < total_fat_slots {
+        let v: u32 = if fsi < fat.len() { fat[fsi] } else { CFB_FREESECT }
+        write_u32_le(mut mut_all, fat_base + fsi * 4u64, v)?
+        fsi += 1u64
+    }
+
+    // 9. Write DIFAT sectors if > 109 FAT sectors.
+    if num_difat_secs > 0u64 {
+        let dsi: u64 = 0u64
+        let fat_cursor: u64 = CFB_HEADER_DIFAT_COUNT
+        while dsi < num_difat_secs {
+            let dbase: u64 = (first_difat_sec.to_u64() + dsi + 1u64) * 512u64
+            let slot: u64 = 0u64
+            while slot < 127u64 {
+                let v: u32 = if fat_cursor < num_fat_secs {
+                    let id: u32 = (first_fat_sec.to_u64() + fat_cursor).to_u32()
+                    fat_cursor += 1u64
+                    id
+                } else {
+                    CFB_FREESECT
+                }
+                write_u32_le(mut mut_all, dbase + slot * 4u64, v)?
+                slot += 1u64
+            }
+            let next_difat: u32 = if dsi + 1u64 < num_difat_secs {
+                (first_difat_sec.to_u64() + dsi + 1u64).to_u32()
+            } else {
+                CFB_ENDOFCHAIN
+            }
+            write_u32_le(mut mut_all, dbase + 127u64 * 4u64, next_difat)?
+            dsi += 1u64
+        }
+    }
+
+    out
+}

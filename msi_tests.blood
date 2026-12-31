@@ -1,0 +1,994 @@
+/// Comprehensive unit & integration test suite for `msi_installer`.
+///
+/// Covers 6-bit stream name compression, Windows codepages, `_StringPool`/`_StringData`
+/// (16-bit, 24-bit long refs, `> 64 KiB` extended strings, refcount ceiling), `_Tables` &
+/// `_Columns` bitfields, transposed columnar row encoding/decoding (`Int16`/`Int32` XOR bias
+/// + `NULL` + negatives, `Str`, `Binary`), OLE `SummaryInformation`, CFB v3 & v4 containers,
+/// embedded binary streams, full `MsiWriter` round-trips, and corruption rejection.
+namespace msi_installer
+
+priv fn make_pattern(len: u64, mult: u64, add: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        v.push(((i * mult + add) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. MSI 6-bit Compressed Stream Name Codec
+// ---------------------------------------------------------------------------
+
+test "streamname_b64_alphabet_roundtrip" {
+    let v: u32 = 0u32
+    while v < 64u32 {
+        let ch: u8 = b64_to_ascii(v)
+        let back: Option<u32> = codepoint_to_b64(ch.to_u32())
+        assert back == .Some(v)
+        v += 1u32
+    }
+    assert codepoint_to_b64(32u32) == .None // ' '
+    assert codepoint_to_b64(45u32) == .None // '-'
+    assert codepoint_to_b64(0x00E9u32) == .None // 'é'
+}
+
+test "streamname_upstream_exact_vectors" {
+    let enc_cols: str = encode_stream_name("_Columns", true)?
+    assert enc_cols == "\u{4840}\u{3b3f}\u{43f2}\u{4438}\u{45b1}"
+    let dec_cols: (str, bool) = decode_stream_name(enc_cols)?
+    assert dec_cols.0 == "_Columns"
+    assert dec_cols.1
+
+    let enc_tbls: str = encode_stream_name("_Tables", true)?
+    assert enc_tbls == "\u{4840}\u{3f7f}\u{4164}\u{422f}\u{4836}"
+    let dec_tbls: (str, bool) = decode_stream_name(enc_tbls)?
+    assert dec_tbls.0 == "_Tables"
+    assert dec_tbls.1
+
+    let enc_app: str = encode_stream_name("App.exe", false)?
+    assert enc_app == "\u{44ca}\u{47b3}\u{46e8}\u{4828}"
+    let dec_app: (str, bool) = decode_stream_name(enc_app)?
+    assert dec_app.0 == "App.exe"
+    assert !dec_app.1
+}
+
+test "streamname_unicode_passthrough_and_utf16le" {
+    let orig: str = "¿Qué pasa?"
+    let enc: str = encode_stream_name(orig, false)?
+    let dec: (str, bool) = decode_stream_name(enc)?
+    assert dec.0 == orig
+    assert !dec.1
+
+    // Direct UTF-16LE zero-alloc round-trip for odd & even lengths + non-6-bit chars
+    let u16buf: [u8; 64] = [0u8; 64]
+    let u8buf: [u8; 128] = [0u8; 128]
+    let names: [str; 4] = ["Property", "InstallExecuteSequence", "Binary.Banner-v2.bmp", "¿Qué pasa?"]
+    let flags: [bool; 4] = [true, true, false, false]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let u16len: u64 = encode_stream_name_utf16le_into(names[i], flags[i], mut u16buf)?
+        let r: (u64, bool) = decode_stream_name_utf16le_into(u16buf[0u64..u16len], mut u8buf)?
+        assert r.1 == flags[i]
+        assert bytes_eq(u8buf[0u64..r.0], names[i])
+        i += 1u64
+    }
+}
+
+test "streamname_validation_rules" {
+    assert is_valid_stream_name("Icon.AppIcon.ico", false)
+    assert is_valid_stream_name("_Columns", true)
+    assert is_valid_stream_name("¿Qué pasa?", false)
+    assert !is_valid_stream_name("", false)
+    assert !is_valid_stream_name("", true)
+    assert !is_valid_stream_name("\u{4840}Stream", false)
+    assert !is_valid_stream_name(
+        "ThisStringIsWayTooLongToBeAStreamNameIMeanSeriouslyWhoWouldTryToUseANameThatIsThisLongItWouldBePrettySilly",
+        false,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 2. CodePages (UTF-8, Windows-1252, US-ASCII, ISO-8859-1)
+// ---------------------------------------------------------------------------
+
+test "codepage_id_and_cp1252_specials" {
+    assert CodePage.from_id(0u32)? == .Utf8
+    assert CodePage.from_id(65001u32)? == .Utf8
+    assert CodePage.from_id(1252u32)? == .Windows1252
+    assert CodePage.from_id(20127u32)? == .UsAscii
+    assert CodePage.from_id(28591u32)? == .Iso88591
+
+    let bad: Result<CodePage, MsiError> = try CodePage.from_id(123456u32)
+    assert bad.is_err()
+
+    // Windows-1252 0x80..0x9F specials: € (0x80), — (0x97), ™ (0x99), ¿Qué pasa?
+    let cp1252_bytes: [u8; 10] = [0xBFu8, 81u8, 117u8, 0xE9u8, 32u8, 112u8, 97u8, 115u8, 97u8, 63u8]
+    let dec: str = CodePage.Windows1252.decode_to_str(cp1252_bytes)?
+    assert dec == "¿Qué pasa?"
+    let enc: Vec<u8> = CodePage.Windows1252.encode_from_str(dec)
+    assert bytes_eq(enc.view_of(), cp1252_bytes)
+
+    let specials_raw: [u8; 3] = [0x80u8, 0x97u8, 0x99u8]
+    let specials_str: str = CodePage.Windows1252.decode_to_str(specials_raw)?
+    assert specials_str == "€—™"
+    let specials_back: Vec<u8> = CodePage.Windows1252.encode_from_str("€—™")
+    assert bytes_eq(specials_back.view_of(), specials_raw)
+
+    // Unmappable Unicode becomes '?' in CP1252 and US-ASCII
+    let unmap_cp: Vec<u8> = CodePage.Windows1252.encode_from_str("Snowman=\u{2603}")
+    assert bytes_eq(unmap_cp.view_of(), "Snowman=?")
+    let unmap_asc: Vec<u8> = CodePage.UsAscii.encode_from_str("¿Qué?")
+    assert bytes_eq(unmap_asc.view_of(), "?Qu??")
+}
+
+// ---------------------------------------------------------------------------
+// 3. _StringPool & _StringData (16-bit, 24-bit, >64KiB, max refcount)
+// ---------------------------------------------------------------------------
+
+test "stringpool_upstream_binary_vectors" {
+    // Upstream build_string_pool: UTF-8 (65001 = 0xFDE9), "Foo" (rc=2), "Quux" (rc=7)
+    let pool_raw: [u8; 12] = [
+        0xE9u8, 0xFDu8, 0x00u8, 0x00u8,
+        0x03u8, 0x00u8, 0x02u8, 0x00u8,
+        0x04u8, 0x00u8, 0x07u8, 0x00u8,
+    ]
+    let sp: StringPool = StringPool.parse_bytes(pool_raw, "FooQuux", MsiLimits.default_limits())?
+    assert sp.codepage == .Utf8
+    assert !sp.long_string_refs
+    assert sp.len() == 2u64
+    assert sp.get_str(1u32) == "Foo"
+    assert sp.refcount(1u32) == 2u16
+    assert sp.get_str(2u32) == "Quux"
+    assert sp.refcount(2u32) == 7u16
+    assert sp.get_str(0u32) == ""
+    assert sp.get_str(99u32) == ""
+
+    // Upstream write_string_pool: CP1252 (1252 = 0x04E4), "Foo" x2, "Quux" x1
+    let wpool: StringPool = StringPool.new(.Windows1252)
+    assert wpool.incref("Foo")? == 1u32
+    assert wpool.incref("Quux")? == 2u32
+    assert wpool.incref("Foo")? == 1u32
+    let enc: (Vec<u8>, Vec<u8>) = wpool.encode_streams()
+    let expected_pool: [u8; 12] = [
+        0xE4u8, 0x04u8, 0x00u8, 0x00u8,
+        0x03u8, 0x00u8, 0x02u8, 0x00u8,
+        0x04u8, 0x00u8, 0x01u8, 0x00u8,
+    ]
+    assert bytes_eq(enc.0.view_of(), expected_pool)
+    assert bytes_eq(enc.1.view_of(), "FooQuux")
+}
+
+test "stringpool_long_string_refs_24bit_bit31" {
+    // Bit 31 (0x8000_0000) sets long_string_refs = true; CP1252 = 0x04E4
+    let pool_raw: [u8; 12] = [
+        0xE4u8, 0x04u8, 0x00u8, 0x80u8,
+        0x03u8, 0x00u8, 0x02u8, 0x00u8,
+        0x04u8, 0x00u8, 0x07u8, 0x00u8,
+    ]
+    let sp: StringPool = StringPool.parse_bytes(pool_raw, "FooQuux", MsiLimits.default_limits())?
+    assert sp.codepage == .Windows1252
+    assert sp.long_string_refs
+    assert sp.len() == 2u64
+    assert sp.get_str(1u32) == "Foo"
+    assert sp.get_str(2u32) == "Quux"
+}
+
+test "stringpool_over_64k_extended_length_roundtrip" {
+    // 70,000 bytes ("bloodms" repeated 10,000 times -> > 65535 bytes!)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70_000u64)
+    let i: u64 = 0u64
+    while i < 10_000u64 {
+        b.push_str("bloodms")
+        i += 1u64
+    }
+    let big_str: str = b.to_str()?
+    assert big_str.len() == 70_000u64
+
+    let sp: StringPool = StringPool.new(.Utf8)
+    let id1: u32 = sp.incref(big_str)?
+    let id2: u32 = sp.incref("short")?
+    assert id1 == 1u32
+    assert id2 == 2u32
+
+    let enc: (Vec<u8>, Vec<u8>) = sp.encode_streams()
+    // Header (4B) + extended entry (2B zero + 2B rc=1 + 4B len=70000) + short entry (4B) = 16 bytes!
+    assert enc.0.len() == 16u64
+    assert enc.0[4u64] == 0u8 && enc.0[5u64] == 0u8
+    assert enc.0[6u64] == 1u8 && enc.0[7u64] == 0u8
+    assert read_u32_le(enc.0.view_of(), 8u64)? == 70_000u32
+
+    let back: StringPool = StringPool.parse_bytes(enc.0.view_of(), enc.1.view_of(), MsiLimits.default_limits())?
+    assert back.len() == 2u64
+    assert back.get_str(1u32) == big_str
+    assert back.get_str(2u32) == "short"
+    assert back.refcount(1u32) == 1u16
+}
+
+test "stringpool_max_refcount_overflow_splits_slot" {
+    // Upstream max_refcount vector: "Foobar" with refcount = 0xFFFE
+    let pool_raw: [u8; 8] = [0xE9u8, 0xFDu8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0xFEu8, 0xFFu8]
+    let sp: StringPool = StringPool.parse_bytes(pool_raw, "Foobar", MsiLimits.default_limits())?
+    assert sp.len() == 1u64
+    assert sp.refcount(1u32) == 0xFFFEu16
+    assert sp.incref("Foobar")? == 1u32
+    assert sp.refcount(1u32) == 0xFFFFu16
+    // Next incref must open slot 2 instead of overflowing u16!
+    assert sp.incref("Foobar")? == 2u32
+    assert sp.len() == 2u64
+    assert sp.refcount(1u32) == 0xFFFFu16
+    assert sp.refcount(2u32) == 1u16
+}
+
+// ---------------------------------------------------------------------------
+// 4. Schema Bitfields & Transposed Columnar Encoding
+// ---------------------------------------------------------------------------
+
+test "column_bitfields_all_types_and_flags" {
+    let c_i16: Column = Column.with_flags("A", .Int16, ColumnFlags.pk())
+    let b_i16: i32 = c_i16.bitfield()
+    assert ColumnType.from_bitfield(b_i16)? == .Int16
+    let s_i16: ColumnSpec = ColumnSpec.from_bitfield("A", b_i16)?
+    assert s_i16.is_primary_key && !s_i16.is_nullable && !s_i16.is_localizable
+
+    let c_i32: Column = Column.with_flags("B", .Int32, ColumnFlags.nullable())
+    let b_i32: i32 = c_i32.bitfield()
+    assert ColumnType.from_bitfield(b_i32)? == .Int32
+    let s_i32: ColumnSpec = ColumnSpec.from_bitfield("B", b_i32)?
+    assert !s_i32.is_primary_key && s_i32.is_nullable && !s_i32.is_localizable
+
+    let c_str: Column = Column.with_flags("C", .Str { max_len: 128u16 }, ColumnFlags.nullable_localizable())
+    let b_str: i32 = c_str.bitfield()
+    assert ColumnType.from_bitfield(b_str)? == .Str { max_len: 128u16 }
+    let s_str: ColumnSpec = ColumnSpec.from_bitfield("C", b_str)?
+    assert s_str.is_nullable && s_str.is_localizable && !s_str.is_primary_key
+
+    let c_bin: Column = Column.with_flags("D", .Binary, ColumnFlags.none())
+    let b_bin: i32 = c_bin.bitfield()
+    assert ColumnType.from_bitfield(b_bin)? == .Binary
+    assert ColumnType.from_bitfield(0x1900i32)? == .Binary // nullable binary
+    assert ColumnType.from_bitfield(0x0501i32)? == .Int16 // field_size 1 -> Int16
+    assert ColumnType.from_bitfield(0x0500i32)? == .Int16 // field_size 0 -> Int16
+
+    let bad: Result<ColumnType, MsiError> = try ColumnType.from_bitfield(0x0503i32)
+    assert bad.is_err()
+}
+
+test "columnar_int16_int32_bias_xor_and_null_rules" {
+    assert decode_msi_int16(0u16) == .Null
+    assert decode_msi_int16(0x8000u16) == .Int { value: 0i32 }
+    assert decode_msi_int16(0x8123u16) == .Int { value: 0x123i32 }
+    assert decode_msi_int16(0x7FFFu16) == .Int { value: -1i32 }
+    assert decode_msi_int16(0xFFFFu16) == .Int { value: 32767i32 }
+    assert decode_msi_int16(0x0001u16) == .Int { value: -32767i32 }
+
+    assert encode_msi_int16(0i32)? == 0x8000u16
+    assert encode_msi_int16(0x123i32)? == 0x8123u16
+    assert encode_msi_int16(-1i32)? == 0x7FFFu16
+    assert encode_msi_int16(32767i32)? == 0xFFFFu16
+    assert encode_msi_int16(-32767i32)? == 0x0001u16
+    let bad16_lo: Result<u16, MsiError> = try encode_msi_int16(-32768i32)
+    let bad16_hi: Result<u16, MsiError> = try encode_msi_int16(32768i32)
+    assert bad16_lo.is_err()
+    assert bad16_hi.is_err()
+
+    assert decode_msi_int32(0u32) == .Null
+    assert decode_msi_int32(0x8000_0000u32) == .Int { value: 0i32 }
+    assert decode_msi_int32(0x8123_4567u32) == .Int { value: 0x0123_4567i32 }
+    assert decode_msi_int32(0x7FFF_FFFFu32) == .Int { value: -1i32 }
+    assert decode_msi_int32(0xFFFF_FFFFu32) == .Int { value: 2_147_483_647i32 }
+    assert decode_msi_int32(0x0000_0001u32) == .Int { value: -2_147_483_647i32 }
+
+    assert encode_msi_int32(0i32)? == 0x8000_0000u32
+    assert encode_msi_int32(0x0123_4567i32)? == 0x8123_4567u32
+    assert encode_msi_int32(-1i32)? == 0x7FFF_FFFFu32
+    assert encode_msi_int32(-2_147_483_647i32)? == 0x0000_0001u32
+    let min_i32: i32 = -2_147_483_647i32 - 1i32
+    let bad32: Result<u32, MsiError> = try encode_msi_int32(min_i32)
+    assert bad32.is_err()
+}
+
+test "columnar_transposed_byte_layout_upstream_insert_row_order" {
+    // Matches rust-msi table.rs::tests::insert_row_order byte-for-byte!
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    let cols: Vec<Column> = [
+        Column.with_flags("Column1", .Binary, ColumnFlags.none()),
+        Column.with_flags("Column2", .Int16, ColumnFlags.pk()),
+        Column.with_flags("Column3", .Int32, ColumnFlags.none()),
+    ]
+    w.create_table("Test", move cols)?
+    w.insert_row("Test", [.Binary, .Int { value: 32767i32 }, .Int { value: 0i32 }])?
+    w.insert_row("Test", [.Binary, .Int { value: 20i32 }, .Int { value: 10i32 }])?
+    w.insert_row("Test", [.Binary, .Int { value: 30i32 }, .Int { value: 20i32 }])?
+
+    let msi_bytes: Vec<u8> = w.build()?
+    let cfb: CfbView = CfbView.open(msi_bytes.view_of())?
+    let u16name: [u8; 64] = [0u8; 64]
+    let nlen: u64 = encode_stream_name_utf16le_into("Test", true, mut u16name)?
+    let .Some(entry) = cfb.find_root_child_utf16le(u16name[0u64..nlen])? else {
+        assert false
+        return ()
+    }
+    let raw: Vec<u8> = cfb.read_stream_vec(entry)?
+    let expected: [u8; 24] = [
+        // Column1 (Binary) x 3 rows
+        0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8,
+        // Column2 (Int16) sorted: 20, 30, 32767
+        0x14u8, 0x80u8, 0x1Eu8, 0x80u8, 0xFFu8, 0xFFu8,
+        // Column3 (Int32) corresponding: 10, 20, 0
+        0x0Au8, 0x00u8, 0x00u8, 0x80u8,
+        0x14u8, 0x00u8, 0x00u8, 0x80u8,
+        0x00u8, 0x00u8, 0x00u8, 0x80u8,
+    ]
+    assert bytes_eq(raw.view_of(), expected)
+}
+
+// ---------------------------------------------------------------------------
+// 5. SummaryInformation OLE Property Set
+// ---------------------------------------------------------------------------
+
+test "summary_info_full_roundtrip_and_template" {
+    let s: SummaryInfo = SummaryInfo.new()
+    s.codepage = .Utf8
+    s.title = .Some("Installation Package")
+    s.subject = .Some("Acme Studio")
+    s.author = .Some("Blood-Libs Contributors")
+    s.keywords = .Some("Installer; MSI; Package")
+    s.comments = .Some("Pure Blood MSI database test")
+    let langs: [u16; 3] = [1033u16, 1046u16, 3084u16]
+    s.set_arch_and_languages("x64", langs)?
+    s.last_saved_by = .Some("Release Bot")
+    s.uuid = .Some("{9BB29B0D-EDC7-4699-9607-A5E201D67ED1}")
+    s.last_printed = .Some(131_343_363_960_000_000u64)
+    s.creation_time = .Some(131_343_363_970_000_000u64)
+    s.last_saved_time = .Some(131_343_363_980_000_000u64)
+    s.page_count = .Some(500i32)
+    s.word_count = .Some(2i32)
+    s.character_count = .Some(42i32)
+    s.creating_application = .Some("Blood-Libs MSI Builder 1.0")
+    s.doc_security = .Some(2i32)
+
+    let raw: Vec<u8> = s.to_bytes()
+    let back: SummaryInfo = SummaryInfo.parse_bytes(raw.view_of())?
+    assert back == s
+    assert back.arch() == .Some("x64")
+    let blangs: Vec<u16> = back.languages()
+    assert blangs.len() == 3u64
+    assert blangs[0u64] == 1033u16
+    assert blangs[1u64] == 1046u16
+    assert blangs[2u64] == 3084u16
+}
+
+test "summary_info_cp1252_encoding_and_bad_fmtid" {
+    let s: SummaryInfo = SummaryInfo.new()
+    s.codepage = .Windows1252
+    s.author = .Some("José €100")
+    let raw: Vec<u8> = s.to_bytes()
+    let back: SummaryInfo = SummaryInfo.parse_bytes(raw.view_of())?
+    assert back.codepage == .Windows1252
+    assert back.author == .Some("José €100")
+
+    // Corrupt FMTID byte -> must fail InvalidSummaryFormatId
+    raw[28u64] = raw[28u64] ^ 0xFFu8
+    let bad: Result<SummaryInfo, MsiError> = try SummaryInfo.parse_bytes(raw.view_of())
+    assert bad.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 6. Embedded CFB v3 & v4 Layer Tests
+// ---------------------------------------------------------------------------
+
+test "cfb_builder_mini_regular_empty_and_30_streams_bst" {
+    let b: CfbBuilder = CfbBuilder.new(INSTALLER_CLSID)
+    let name_u16: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 30u64 {
+        let sname: str = "Stream_$i.dat"
+        let nlen: u64 = encode_stream_name_utf16le_into(sname, false, mut name_u16)?
+        let sz: u64 = if i == 0u64 {
+            0u64
+        } else if (i % 4u64) == 0u64 {
+            4096u64 + i * 113u64
+        } else {
+            17u64 + i * 97u64
+        }
+        b.put_stream_utf16le(name_u16[0u64..nlen], make_pattern(sz, 13u64 + i, 5u64))?
+        i += 1u64
+    }
+    let img: Vec<u8> = b.build()?
+    let v: CfbView = CfbView.open(img.view_of())?
+    assert v.header.major_version == 3u16
+    assert bytes_eq(v.root.clsid, INSTALLER_CLSID)
+
+    // Verify O(log N) BST lookup + exact payload bytes for all 30 streams.
+    let j: u64 = 0u64
+    while j < 30u64 {
+        let sname: str = "Stream_$j.dat"
+        let nlen: u64 = encode_stream_name_utf16le_into(sname, false, mut name_u16)?
+        let .Some(entry) = v.find_root_child_utf16le(name_u16[0u64..nlen])? else {
+            assert false
+            return ()
+        }
+        let sz: u64 = if j == 0u64 {
+            0u64
+        } else if (j % 4u64) == 0u64 {
+            4096u64 + j * 113u64
+        } else {
+            17u64 + j * 97u64
+        }
+        let got: Vec<u8> = v.read_stream_vec(entry)?
+        let exp: Vec<u8> = make_pattern(sz, 13u64 + j, 5u64)
+        assert bytes_eq(got.view_of(), exp.view_of())
+        j += 1u64
+    }
+}
+
+test "cfb_v4_4096_sector_synthetic_read" {
+    // Minimal synthetic MS-CFB v4 image: header (4096B) + sector 0 (dir) + sector 1 (stream) + sector 2 (FAT)
+    let img: Vec<u8> = Vec.filled<u8>(4u64 * 4096u64, 0u8)
+    let m: [u8] = img.slice_mut(0u64, 4u64 * 4096u64)
+    let magic: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for k in 0u64..8u64 { m[k] = magic[k] }
+    write_u16_le(mut m, 24u64, 0x003Eu16)?
+    write_u16_le(mut m, 26u64, 4u16)? // V4
+    write_u16_le(mut m, 28u64, 0xFFFEu16)?
+    write_u16_le(mut m, 30u64, 12u16)? // 4096B sectors
+    write_u16_le(mut m, 32u64, 6u16)?
+    write_u32_le(mut m, 40u64, 1u32)? // num_dir_sectors
+    write_u32_le(mut m, 44u64, 1u32)? // num_fat_sectors
+    write_u32_le(mut m, 48u64, 0u32)? // first_dir_sector
+    write_u32_le(mut m, 56u64, 4096u32)?
+    write_u32_le(mut m, 60u64, CFB_ENDOFCHAIN)?
+    write_u32_le(mut m, 64u64, 0u32)?
+    write_u32_le(mut m, 68u64, CFB_ENDOFCHAIN)?
+    write_u32_le(mut m, 72u64, 0u32)?
+    write_u32_le(mut m, 76u64, 2u32)? // FAT at sector 2
+    for di in 1u64..109u64 {
+        write_u32_le(mut m, 76u64 + di * 4u64, CFB_FREESECT)?
+    }
+    // Sector 0 (offset 4096): Dir entry 0 (Root) + Dir entry 1 ("Data", 4096B at sector 1)
+    let d0: u64 = 4096u64
+    let rname: [u8; 20] = [82u8, 0u8, 111u8, 0u8, 111u8, 0u8, 116u8, 0u8, 32u8, 0u8, 69u8, 0u8, 110u8, 0u8, 116u8, 0u8, 114u8, 0u8, 121u8, 0u8]
+    for k in 0u64..20u64 { m[d0 + k] = rname[k] }
+    write_u16_le(mut m, d0 + 64u64, 22u16)?
+    m[d0 + 66u64] = CFB_OBJ_ROOT
+    m[d0 + 67u64] = CFB_COLOR_BLACK
+    write_u32_le(mut m, d0 + 68u64, CFB_NO_STREAM)?
+    write_u32_le(mut m, d0 + 72u64, CFB_NO_STREAM)?
+    write_u32_le(mut m, d0 + 76u64, 1u32)?
+    write_u32_le(mut m, d0 + 116u64, CFB_ENDOFCHAIN)?
+
+    let d1: u64 = 4096u64 + 128u64
+    let sname: [u8; 8] = [68u8, 0u8, 97u8, 0u8, 116u8, 0u8, 97u8, 0u8]
+    for k in 0u64..8u64 { m[d1 + k] = sname[k] }
+    write_u16_le(mut m, d1 + 64u64, 10u16)?
+    m[d1 + 66u64] = CFB_OBJ_STREAM
+    m[d1 + 67u64] = CFB_COLOR_BLACK
+    write_u32_le(mut m, d1 + 68u64, CFB_NO_STREAM)?
+    write_u32_le(mut m, d1 + 72u64, CFB_NO_STREAM)?
+    write_u32_le(mut m, d1 + 76u64, CFB_NO_STREAM)?
+    write_u32_le(mut m, d1 + 116u64, 1u32)?
+    write_u64_le(mut m, d1 + 120u64, 4096u64)?
+    // Sector 1 (offset 8192): payload
+    for k in 0u64..4096u64 { m[8192u64 + k] = ((k * 7u64 + 3u64) & 0xFFu64).to_u8() }
+    // Sector 2 (offset 12288): FAT
+    write_u32_le(mut m, 12288u64, CFB_ENDOFCHAIN)? // sec 0 dir
+    write_u32_le(mut m, 12288u64 + 4u64, CFB_ENDOFCHAIN)? // sec 1 stream
+    write_u32_le(mut m, 12288u64 + 8u64, CFB_FATSECT)? // sec 2 FAT
+
+    let v: CfbView = CfbView.open(img.view_of())?
+    assert v.header.major_version == 4u16
+    assert v.header.sector_len == 4096u64
+    let .Some(e) = v.find_root_child_utf16le(sname)? else { assert false; return () }
+    let payload: Vec<u8> = v.read_stream_vec(e)?
+    assert payload.len() == 4096u64
+    assert payload[0u64] == 3u8
+    assert payload[100u64] == ((100u64 * 7u64 + 3u64) & 0xFFu64).to_u8()
+}
+
+test "cfb_fat_cycle_detection_rejects_loop" {
+    let b: CfbBuilder = CfbBuilder.new(INSTALLER_CLSID)
+    let name_u16: [u8; 64] = [0u8; 64]
+    let nlen: u64 = encode_stream_name_utf16le_into("Big.bin", false, mut name_u16)?
+    b.put_stream_utf16le(name_u16[0u64..nlen], make_pattern(8192u64, 3u64, 1u64))?
+    let img: Vec<u8> = b.build()?
+
+    // Locate the regular stream's first sector and point its FAT entry back to itself.
+    let v0: CfbView = CfbView.open(img.view_of())?
+    let .Some(e0) = v0.find_root_child_utf16le(name_u16[0u64..nlen])? else { assert false; return () }
+    let s0: u32 = e0.start_sector
+    let fat_sec: u32 = v0.fat_sector_id(0u64)?
+    let fat_off: u64 = v0.sector_offset(fat_sec)? + s0.to_u64() * 4u64
+    let m: [u8] = img.slice_mut(0u64, img.len())
+    write_u32_le(mut m, fat_off, s0)? // self-loop cycle!
+
+    let v1: CfbView = CfbView.open(img.view_of())?
+    let .Some(e1) = v1.find_root_child_utf16le(name_u16[0u64..nlen])? else { assert false; return () }
+    let res: Result<Vec<u8>, MsiError> = try v1.read_stream_vec(e1)
+    assert res.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Full End-to-End MsiWriter -> MsiPackage & MsiPackageView Round-Trips
+// ---------------------------------------------------------------------------
+
+test "msi_package_types_installer_patch_transform" {
+    let pts: [PackageType; 3] = [.Installer, .Patch, .Transform]
+    let titles: [str; 3] = ["Installation Database", "Patch", "Transform"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let w: MsiWriter = MsiWriter.new(pts[i])
+        let img: Vec<u8> = w.build()?
+        let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+        assert pkg.package_type == pts[i]
+        assert pkg.summary_info.title == .Some(titles[i].clone())
+        assert pkg.has_table("_Tables")
+        assert pkg.has_table("_Columns")
+        assert !pkg.has_digital_signature
+        i += 1u64
+    }
+}
+
+test "msi_full_multitable_and_binary_streams_roundtrip" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.summary.title = .Some("Installation Database")
+    w.summary.subject = .Some("Demo Suite 2.0")
+    w.summary.author = .Some("Blood-Libs")
+    w.summary.comments = .Some("Multi-table round-trip verification")
+    w.summary.creating_application = .Some("Blood-Libs MSI Builder 1.0")
+    w.summary.page_count = .Some(500i32)
+    w.summary.word_count = .Some(2i32)
+    w.summary.set_arch_and_languages("x64", [1033u16])?
+
+    // Property table
+    w.create_table("Property", [
+        Column.with_flags("Property", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.localizable()),
+    ])?
+    w.insert_row("Property", [.Str { value: "ProductName" }, .Str { value: "Demo Suite" }])?
+    w.insert_row("Property", [.Str { value: "ProductVersion" }, .Str { value: "2.0.1" }])?
+    w.insert_row("Property", [.Str { value: "Manufacturer" }, .Str { value: "Blood-Libs" }])?
+
+    // Registry table with negative Int16 (-1 = HKMU) and NULLs
+    w.create_table("Registry", [
+        Column.with_flags("Registry", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Root", .Int16, ColumnFlags.none()),
+        Column.with_flags("Key", .Str { max_len: 255u16 }, ColumnFlags.localizable()),
+        Column.with_flags("Name", .Str { max_len: 255u16 }, ColumnFlags.nullable_localizable()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.nullable_localizable()),
+    ])?
+    w.insert_row("Registry", [
+        .Str { value: "Reg_1" },
+        .Int { value: -1i32 },
+        .Str { value: "Software\\Demo" },
+        .Null,
+        .Str { value: "1" },
+    ])?
+    w.insert_row("Registry", [
+        .Str { value: "Reg_2" },
+        .Int { value: 2i32 },
+        .Str { value: "Software\\Demo\\Sub" },
+        .Str { value: "InstallDir" },
+        .Null,
+    ])?
+
+    // File table with Int32 FileSize (large values + negative test in CustomAction)
+    w.create_table("File", [
+        Column.with_flags("File", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("FileName", .Str { max_len: 255u16 }, ColumnFlags.localizable()),
+        Column.with_flags("FileSize", .Int32, ColumnFlags.none()),
+        Column.with_flags("Attributes", .Int16, ColumnFlags.nullable()),
+    ])?
+    w.insert_row("File", [
+        .Str { value: "f_main" },
+        .Str { value: "demo.exe" },
+        .Int { value: 14_823_912i32 },
+        .Int { value: 512i32 },
+    ])?
+    w.insert_row("File", [
+        .Str { value: "f_doc" },
+        .Str { value: "readme.md" },
+        .Int { value: 0i32 },
+        .Null,
+    ])?
+
+    // Empty table (schema declared, 0 rows -> no data stream)
+    w.create_table("EmptyTbl", [
+        Column.with_flags("Id", .Int16, ColumnFlags.pk()),
+        Column.with_flags("Note", .Str { max_len: 64u16 }, ColumnFlags.nullable()),
+    ])?
+
+    // Embedded binary streams (mini-stream < 4096B and regular stream >= 4096B)
+    let ico: Vec<u8> = make_pattern(640u64, 17u64, 9u64)
+    let cab: Vec<u8> = make_pattern(6400u64, 31u64, 2u64)
+    w.add_stream("Icon.App.ico", ico.view_of())?
+    w.add_stream("media1.cab", cab.view_of())?
+
+    let msi_bytes: Vec<u8> = w.build()?
+    let pkg: MsiPackage = MsiPackage.open(msi_bytes.view_of())?
+
+    assert pkg.package_type == .Installer
+    assert pkg.summary_info.subject == .Some("Demo Suite 2.0")
+    assert pkg.summary_info.arch() == .Some("x64")
+    assert pkg.summary_info.page_count == .Some(500i32)
+
+    // 4 user tables + _Columns + _Tables = 6 tables in ASCII sorted order
+    assert pkg.tables.len() == 6u64
+    assert pkg.tables[0u64].name == "EmptyTbl"
+    assert pkg.tables[1u64].name == "File"
+    assert pkg.tables[2u64].name == "Property"
+    assert pkg.tables[3u64].name == "Registry"
+    assert pkg.tables[4u64].name == "_Columns"
+    assert pkg.tables[5u64].name == "_Tables"
+
+    assert pkg.rows_of("EmptyTbl")?.len() == 0u64
+    assert pkg.rows_of("Property")?.len() == 3u64
+    assert pkg.rows_of("Registry")?.len() == 2u64
+    assert pkg.rows_of("Registry")?[0u64].values[1u64] == .Int { value: -1i32 }
+    assert pkg.rows_of("Registry")?[0u64].values[3u64] == .Null
+    assert pkg.rows_of("File")?[0u64].values[2u64] == .Int { value: 14_823_912i32 }
+    assert pkg.rows_of("File")?[1u64].values[2u64] == .Int { value: 0i32 }
+    assert pkg.rows_of("File")?[1u64].values[3u64] == .Null
+
+    assert pkg.binary_streams.len() == 2u64
+    assert pkg.has_stream("Icon.App.ico")
+    assert pkg.has_stream("media1.cab")
+    assert bytes_eq(pkg.stream_bytes("Icon.App.ico")?, ico.view_of())
+    assert bytes_eq(pkg.stream_bytes("media1.cab")?, cab.view_of())
+}
+
+test "msi_long_string_refs_24bit_package_roundtrip" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.set_long_string_refs(true)
+    w.create_table("Property", [
+        Column.with_flags("Property", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.nullable()),
+    ])?
+    w.insert_row("Property", [.Str { value: "KeyA" }, .Str { value: "ValA" }])?
+    w.insert_row("Property", [.Str { value: "KeyB" }, .Null])?
+    let img: Vec<u8> = w.build()?
+
+    let view: MsiPackageView = MsiPackageView.open(img.view_of())?
+    assert view.long_string_refs()
+    let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+    assert pkg.string_pool.long_string_refs
+    assert pkg.rows_of("Property")?.len() == 2u64
+    assert pkg.rows_of("Property")?[0u64].values[0u64] == .Str { value: "KeyA" }
+    assert pkg.rows_of("Property")?[0u64].values[1u64] == .Str { value: "ValA" }
+    assert pkg.rows_of("Property")?[1u64].values[1u64] == .Null
+}
+
+test "msi_cp1252_package_roundtrip" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.set_codepage(.Windows1252)
+    w.summary.author = .Some("Ação — €99")
+    w.create_table("Messages", [
+        Column.with_flags("Id", .Int16, ColumnFlags.pk()),
+        Column.with_flags("Text", .Str { max_len: 128u16 }, ColumnFlags.localizable()),
+    ])?
+    w.insert_row("Messages", [.Int { value: 1i32 }, .Str { value: "¿Qué pasa? — €10™" }])?
+    let img: Vec<u8> = w.build()?
+
+    let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+    assert pkg.string_pool.codepage == .Windows1252
+    assert pkg.summary_info.codepage == .Windows1252
+    assert pkg.summary_info.author == .Some("Ação — €99")
+    assert pkg.rows_of("Messages")?[0u64].values[1u64] == .Str { value: "¿Qué pasa? — €10™" }
+}
+
+test "msi_multiblock_stringdata_cross_sector_boundary" {
+    // Force _StringData > 4096 bytes so strings cross 512B CFB sector boundaries!
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.create_table("Notes", [
+        Column.with_flags("Id", .Int16, ColumnFlags.pk()),
+        Column.with_flags("Body", .Str { max_len: 0u16 }, ColumnFlags.none()),
+    ])?
+    let i: i32 = 1i32
+    while i <= 80i32 {
+        let s: str = "Long-entry-number-$i-with-padding-to-cross-cfb-512-byte-sector-boundaries-café!"
+        w.insert_row("Notes", [.Int { value: i }, .Str { value: move s }])?
+        i += 1i32
+    }
+    let img: Vec<u8> = w.build()?
+    let view: MsiPackageView = MsiPackageView.open(img.view_of())?
+    let offsets: [u32; 512] = [0u32; 512]
+    let lens: [u32; 512] = [0u32; 512]
+    let ns: u32 = view.string_pool.build_index_into(view.cfb, mut offsets, mut lens)?
+    assert ns >= 80u32
+
+    let specs: [ColumnSpec; 32] = [ColumnSpec.empty(); 32]
+    let cur: MsiTableCursor = view.open_table_cursor_into("Notes", offsets, lens, mut specs)?
+    assert cur.num_rows == 80u64
+    let buf: [u8; 256] = [0u8; 256]
+    let r: u64 = 0u64
+    while r < 80u64 {
+        let id_cell: MsiValueRef = cur.read_cell(view.cfb, r, 0u64)?
+        let expected_id: i32 = (r + 1u64).to_i32()
+        assert id_cell == .Int { value: expected_id }
+        let .StrRef { id: sid } = cur.read_cell(view.cfb, r, 1u64)? else { assert false; return () }
+        let dlen: u64 = view.string_pool.decode_indexed_into(view.cfb, sid, offsets, lens, mut buf)?
+        let exp: str = "Long-entry-number-$expected_id-with-padding-to-cross-cfb-512-byte-sector-boundaries-café!"
+        assert bytes_eq(buf[0u64..dlen], exp)
+        // Also test scan lookup without index
+        let dlen2: u64 = view.string_pool.decode_scan_into(view.cfb, sid, mut buf)?
+        assert dlen2 == dlen
+        r += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Writer & Reader Error Validation Tests
+// ---------------------------------------------------------------------------
+
+test "writer_rejects_invalid_tables_columns_and_values" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    // Invalid table name
+    let r1: Result<(), MsiError> = try w.create_table("99Bad", [Column.with_flags("A", .Int16, ColumnFlags.pk())])
+    assert r1.is_err()
+    // Empty columns
+    let r2: Result<(), MsiError> = try w.create_table("EmptyCols", [])
+    assert r2.is_err()
+    // No primary key
+    let r3: Result<(), MsiError> = try w.create_table("NoPk", [Column.new("A", .Int16)])
+    assert r3.is_err()
+    // Duplicate column name
+    let r4: Result<(), MsiError> = try w.create_table("DupCol", [
+        Column.with_flags("A", .Int16, ColumnFlags.pk()),
+        Column.new("A", .Int32),
+    ])
+    assert r4.is_err()
+
+    // Valid table
+    w.create_table("Items", [
+        Column.with_flags("Id", .Int16, ColumnFlags.pk()),
+        Column.new("Name", .Str { max_len: 32u16 }),
+    ])?
+    // Duplicate table
+    let r5: Result<(), MsiError> = try w.create_table("Items", [Column.with_flags("Id", .Int16, ColumnFlags.pk())])
+    assert r5.is_err()
+    // Non-nullable NULL
+    let r6: Result<(), MsiError> = try w.insert_row("Items", [.Int { value: 1i32 }, .Null])
+    assert r6.is_err()
+    // Wrong value type
+    let r7: Result<(), MsiError> = try w.insert_row("Items", [.Str { value: "bad" }, .Str { value: "ok" }])
+    assert r7.is_err()
+    // Int16 out of range (-32768)
+    let r8: Result<(), MsiError> = try w.insert_row("Items", [.Int { value: -32768i32 }, .Str { value: "ok" }])
+    assert r8.is_err()
+    // Insert valid + reject duplicate PK
+    w.insert_row("Items", [.Int { value: 7i32 }, .Str { value: "seven" }])?
+    let r9: Result<(), MsiError> = try w.insert_row("Items", [.Int { value: 7i32 }, .Str { value: "dup" }])
+    assert r9.is_err()
+    // Invalid binary stream name (starts with table prefix 0x4840)
+    let r10: Result<(), MsiError> = try w.add_stream("\u{4840}Bad", [1u8, 2u8])
+    assert r10.is_err()
+}
+
+test "reader_rejects_bad_magic_clsid_and_missing_streams" {
+    let e1: Result<MsiPackageView, MsiError> = try MsiPackageView.open([])
+    assert e1.is_err()
+    let e2: Result<MsiPackageView, MsiError> = try MsiPackageView.open([0u8; 512])
+    assert e2.is_err()
+
+    // Valid CFB with unrecognized Root CLSID -> UnrecognizedPackageClsid
+    let bad_clsid: [u8; 16] = [1u8; 16]
+    let cfb1: CfbBuilder = CfbBuilder.new(bad_clsid)
+    let raw1: Vec<u8> = cfb1.build()?
+    let e3: Result<MsiPackageView, MsiError> = try MsiPackageView.open(raw1.view_of())
+    assert e3.is_err()
+
+    // Valid Installer CLSID but missing SummaryInformation -> MissingSummaryInfo
+    let cfb2: CfbBuilder = CfbBuilder.new(INSTALLER_CLSID)
+    let raw2: Vec<u8> = cfb2.build()?
+    let e4: Result<MsiPackageView, MsiError> = try MsiPackageView.open(raw2.view_of())
+    assert e4.is_err()
+
+    // Valid Installer CLSID + SummaryInformation but missing _StringPool -> MissingStringPool
+    let cfb3: CfbBuilder = CfbBuilder.new(INSTALLER_CLSID)
+    let nbuf: [u8; 64] = [0u8; 64]
+    let nlen: u64 = ascii_to_utf16le_into(SUMMARY_INFO_STREAM_NAME, mut nbuf)?
+    cfb3.put_stream_utf16le(nbuf[0u64..nlen], SummaryInfo.new().to_bytes())?
+    let raw3: Vec<u8> = cfb3.build()?
+    let e5: Result<MsiPackageView, MsiError> = try MsiPackageView.open(raw3.view_of())
+    assert e5.is_err()
+}
+
+test "msi_summary_info_view_zero_alloc_all_fields" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.summary.title = .Some("Title Test")
+    w.summary.subject = .Some("Subject Test")
+    w.summary.author = .Some("Author Test")
+    w.summary.comments = .Some("Comments Test")
+    w.summary.creating_application = .Some("Blood-Libs MSI Builder 1.0")
+    w.summary.set_arch_and_languages("Arm64", [1033u16, 1041u16])?
+    w.summary.page_count = .Some(500i32)
+    w.summary.word_count = .Some(6i32)
+    w.summary.creation_time = .Some(133_000_000_000_000_000u64)
+
+    let img: Vec<u8> = w.build()?
+    let view: MsiPackageView = MsiPackageView.open(img.view_of())?
+    let buf: [u8; 256] = [0u8; 256]
+    let .Some(l1) = view.summary.read_lpstr_into(view.cfb, PID_TITLE, mut buf)? else { assert false; return () }
+    assert bytes_eq(buf[0u64..l1], "Title Test")
+    let .Some(l2) = view.summary.read_lpstr_into(view.cfb, PID_AUTHOR, mut buf)? else { assert false; return () }
+    assert bytes_eq(buf[0u64..l2], "Author Test")
+    let .Some(l3) = view.summary.read_arch_into(view.cfb, mut buf)? else { assert false; return () }
+    assert bytes_eq(buf[0u64..l3], "Arm64")
+    assert view.summary.read_i4(view.cfb, PID_PAGE_COUNT)? == .Some(500i32)
+    assert view.summary.read_i4(view.cfb, PID_WORD_COUNT)? == .Some(6i32)
+    assert view.summary.read_filetime(view.cfb, PID_CREATION_TIME)? == .Some(133_000_000_000_000_000u64)
+}
+
+test "msi_binary_stream_lookup_and_not_found" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.add_stream("Binary.Alpha", [10u8, 20u8, 30u8])?
+    w.add_stream("Binary.Beta", [40u8, 50u8])?
+    let img: Vec<u8> = w.build()?
+
+    let view: MsiPackageView = MsiPackageView.open(img.view_of())?
+    assert view.find_binary_stream("Binary.Alpha")?.is_some()
+    assert view.find_binary_stream("Binary.Beta")?.is_some()
+    assert view.find_binary_stream("Binary.Missing")?.is_none()
+
+    let slots: [BinaryStreamSlot; 8] = [BinaryStreamSlot.empty(); 8]
+    let cnt: u64 = view.list_binary_streams_sorted_into(mut slots)?
+    assert cnt == 2u64
+    assert bytes_eq(slots[0u64].name_utf8[0u64..slots[0u64].name_len], "Binary.Alpha")
+    assert bytes_eq(slots[1u64].name_utf8[0u64..slots[1u64].name_len], "Binary.Beta")
+
+    let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+    let missing: Result<[u8], MsiError> = try pkg.stream_bytes("Binary.Missing")
+    assert missing.is_err()
+}
+
+test "msi_table_not_found_and_columns_mismatch_errors" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.create_table("Property", [
+        Column.with_flags("Property", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.none()),
+    ])?
+    let img: Vec<u8> = w.build()?
+    let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+    assert !pkg.has_table("DoesNotExist")
+    assert pkg.get_table("DoesNotExist").is_none()
+    let e: Result<view Vec<MsiRow>, MsiError> = try pkg.rows_of("DoesNotExist")
+    assert e.is_err()
+}
+
+test "msi_composite_primary_key_and_row_sorting" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.create_table("FeatureComponents", [
+        Column.with_flags("Feature_", .Str { max_len: 38u16 }, ColumnFlags.pk()),
+        Column.with_flags("Component_", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+    ])?
+    w.insert_row("FeatureComponents", [.Str { value: "FeatA" }, .Str { value: "Comp1" }])?
+    w.insert_row("FeatureComponents", [.Str { value: "FeatA" }, .Str { value: "Comp2" }])?
+    w.insert_row("FeatureComponents", [.Str { value: "FeatB" }, .Str { value: "Comp1" }])?
+    // Duplicate composite key must be rejected
+    let dup: Result<(), MsiError> = try w.insert_row(
+        "FeatureComponents",
+        [.Str { value: "FeatA" }, .Str { value: "Comp2" }],
+    )
+    assert dup.is_err()
+
+    let img: Vec<u8> = w.build()?
+    let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+    assert pkg.rows_of("FeatureComponents")?.len() == 3u64
+}
+
+test "msi_many_columns_and_all_four_column_types_in_one_table" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.create_table("Mixed", [
+        Column.with_flags("Id", .Int16, ColumnFlags.pk()),
+        Column.with_flags("Count", .Int32, ColumnFlags.nullable()),
+        Column.with_flags("Label", .Str { max_len: 64u16 }, ColumnFlags.nullable_localizable()),
+        Column.with_flags("Blob", .Binary, ColumnFlags.none()),
+    ])?
+    w.insert_row("Mixed", [.Int { value: -500i32 }, .Int { value: -999_999i32 }, .Str { value: "neg" }, .Binary])?
+    w.insert_row("Mixed", [.Int { value: 0i32 }, .Null, .Null, .Binary])?
+    w.insert_row("Mixed", [.Int { value: 32767i32 }, .Int { value: 2_147_483_647i32 }, .Str { value: "max" }, .Binary])?
+
+    let img: Vec<u8> = w.build()?
+    let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+    let rows: view Vec<MsiRow> = pkg.rows_of("Mixed")?
+    assert rows.len() == 3u64
+    assert rows[0u64].values[0u64] == .Int { value: -500i32 }
+    assert rows[0u64].values[1u64] == .Int { value: -999_999i32 }
+    assert rows[0u64].values[2u64] == .Str { value: "neg" }
+    assert rows[0u64].values[3u64] == .Binary
+    assert rows[1u64].values[0u64] == .Int { value: 0i32 }
+    assert rows[1u64].values[1u64] == .Null
+    assert rows[1u64].values[2u64] == .Null
+    assert rows[1u64].values[3u64] == .Binary
+    assert rows[2u64].values[0u64] == .Int { value: 32767i32 }
+    assert rows[2u64].values[1u64] == .Int { value: 2_147_483_647i32 }
+    assert rows[2u64].values[2u64] == .Str { value: "max" }
+    assert rows[2u64].values[3u64] == .Binary
+}
+
+test "stringpool_unused_zero_refcount_slots" {
+    // Entry 1: "Foo" (len=3, rc=1); Entry 2: unused slot (len=0, rc=0); Entry 3: "Bar" (len=3, rc=2)
+    let pool_raw: [u8; 16] = [
+        0xE9u8, 0xFDu8, 0x00u8, 0x00u8,
+        0x03u8, 0x00u8, 0x01u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x00u8, 0x02u8, 0x00u8,
+    ]
+    let sp: StringPool = StringPool.parse_bytes(pool_raw, "FooBar", MsiLimits.default_limits())?
+    assert sp.len() == 3u64
+    assert sp.get_str(1u32) == "Foo"
+    assert sp.refcount(1u32) == 1u16
+    assert sp.get_str(2u32) == ""
+    assert sp.refcount(2u32) == 0u16
+    assert sp.get_str(3u32) == "Bar"
+    assert sp.refcount(3u32) == 2u16
+}
+
+test "msi_limits_enforced_on_strings_and_stream_size" {
+    let w: MsiWriter = MsiWriter.new(.Installer)
+    w.create_table("Property", [
+        Column.with_flags("Property", .Str { max_len: 72u16 }, ColumnFlags.pk()),
+        Column.with_flags("Value", .Str { max_len: 0u16 }, ColumnFlags.none()),
+    ])?
+    w.insert_row("Property", [.Str { value: "P1" }, .Str { value: "V1" }])?
+    w.insert_row("Property", [.Str { value: "P2" }, .Str { value: "V2" }])?
+    let img: Vec<u8> = w.build()?
+
+    let tight_str: MsiLimits = MsiLimits.default_limits()
+    tight_str.max_strings = 2u64
+    let r1: Result<MsiPackageView, MsiError> = try MsiPackageView.open_with_limits(img.view_of(), tight_str)
+    assert r1.is_err()
+
+    let tight_stream: MsiLimits = MsiLimits.default_limits()
+    tight_stream.max_stream_bytes = 8u64
+    let r2: Result<MsiPackageView, MsiError> = try MsiPackageView.open_with_limits(img.view_of(), tight_stream)
+    assert r2.is_err()
+}
+
+test "msi_digital_signature_detection_and_default_summary_codepage" {
+    // Build a raw CFB MSI containing \x05SummaryInformation (without PID_CODEPAGE) + \x05DigitalSignature
+    let cfb: CfbBuilder = CfbBuilder.new(INSTALLER_CLSID)
+    let nbuf: [u8; 64] = [0u8; 64]
+
+    // Minimal PropertySet with only PID_TITLE = "Signed" (no PID_CODEPAGE -> defaults to UTF-8)
+    let ps: std.bytes.Bytes = std.bytes.Bytes.new()
+    ps.push_u16_le(0xFFFEu16)
+    ps.push_u16_le(0u16)
+    ps.push_u16_le(10u16)
+    ps.push_u16_le(2u16)
+    for _ in 0u64..16u64 { ps.push_byte(0u8) }
+    ps.push_u32_le(1u32)
+    ps.push_bytes(SUMMARY_FMTID)
+    ps.push_u32_le(48u32)
+    // Section: size=32, num_props=1, pid=2, off=16, VT_LPSTR(30), len=7, "Signed\0\0"
+    ps.push_u32_le(32u32)
+    ps.push_u32_le(1u32)
+    ps.push_u32_le(PID_TITLE)
+    ps.push_u32_le(16u32)
+    ps.push_u32_le(VT_LPSTR)
+    ps.push_u32_le(7u32)
+    ps.push_str("Signed")
+    ps.push_byte(0u8)
+    ps.push_byte(0u8)
+
+    let l_sum: u64 = ascii_to_utf16le_into(SUMMARY_INFO_STREAM_NAME, mut nbuf)?
+    cfb.put_stream_utf16le(nbuf[0u64..l_sum], std.bytes.Bytes.into_vec(move ps))?
+
+    let l_sig: u64 = ascii_to_utf16le_into(DIGITAL_SIGNATURE_STREAM_NAME, mut nbuf)?
+    cfb.put_stream_utf16le(nbuf[0u64..l_sig], [0x30u8, 0x82u8, 0x01u8, 0x00u8])?
+
+    let sp: StringPool = StringPool.new(.Utf8)
+    let enc_sp: (Vec<u8>, Vec<u8>) = sp.encode_streams()
+    let l_sp: u64 = encode_stream_name_utf16le_into(STRING_POOL_TABLE_NAME, true, mut nbuf)?
+    cfb.put_stream_utf16le(nbuf[0u64..l_sp], move enc_sp.0)?
+    let l_sd: u64 = encode_stream_name_utf16le_into(STRING_DATA_TABLE_NAME, true, mut nbuf)?
+    cfb.put_stream_utf16le(nbuf[0u64..l_sd], move enc_sp.1)?
+
+    let img: Vec<u8> = cfb.build()?
+    let pkg: MsiPackage = MsiPackage.open(img.view_of())?
+    assert pkg.has_digital_signature
+    assert pkg.binary_streams.len() == 0u64 // \x05DigitalSignature is NOT listed as a binary stream!
+    assert pkg.summary_info.codepage == .Utf8
+    assert pkg.summary_info.title == .Some("Signed")
+}

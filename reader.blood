@@ -1,0 +1,788 @@
+/// Windows Installer Package readers:
+/// - Zero-allocation `MsiPackageView` (proven under `@budget(max_heap_allocs: 0)` for full
+///   catalog traversal, transposed columnar row iteration, `SummaryInfoView`, and binary streams).
+/// - High-level owned `MsiPackage` (`tables`, `select_rows`, `summary_info`, `streams`, `read_stream`).
+namespace msi_installer
+
+// ---------------------------------------------------------------------------
+// PackageType & Windows Mixed-Endian Root Storage CLSIDs
+// ---------------------------------------------------------------------------
+
+/// Installer package CLSID (`000C1084-0000-0000-C000-000000000046` in Windows LE/BE layout).
+pub const INSTALLER_CLSID: [u8; 16] = [
+    0x84u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+/// Patch package CLSID (`000C1086-0000-0000-C000-000000000046` in Windows LE/BE layout).
+pub const PATCH_CLSID: [u8; 16] = [
+    0x86u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+/// Transform package CLSID (`000C1082-0000-0000-C000-000000000046` in Windows LE/BE layout).
+pub const TRANSFORM_CLSID: [u8; 16] = [
+    0x82u8, 0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+/// Windows Installer package kind identified by the CFB Root Storage CLSID.
+@derive(Copy, Eq, Show)
+pub enum PackageType {
+    /// `.msi` / `.msm` installation database (`000C1084-...`).
+    Installer
+    /// `.msp` patch package (`000C1086-...`).
+    Patch
+    /// `.mst` transform package (`000C1082-...`).
+    Transform
+}
+
+/// Resolve a `PackageType` from a 16-byte Root Storage CLSID.
+pub fn PackageType.from_clsid(clsid: [u8; 16]) -> PackageType fails { MsiError } {
+    if bytes_eq(clsid, INSTALLER_CLSID) {
+        .Installer
+    } else if bytes_eq(clsid, PATCH_CLSID) {
+        .Patch
+    } else if bytes_eq(clsid, TRANSFORM_CLSID) {
+        .Transform
+    } else {
+        fail .UnrecognizedPackageClsid
+    }
+}
+
+/// Return the 16-byte Root Storage CLSID for this `PackageType`.
+pub fn PackageType.clsid(pt: PackageType) -> [u8; 16] {
+    match pt {
+        .Installer => INSTALLER_CLSID,
+        .Patch => PATCH_CLSID,
+        .Transform => TRANSFORM_CLSID,
+    }
+}
+
+/// Default `SummaryInfo.title` string for a newly created package of this type.
+pub fn PackageType.default_title(pt: PackageType) -> str {
+    match pt {
+        .Installer => "Installation Database",
+        .Patch => "Patch",
+        .Transform => "Transform",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Slots for Table & Binary Stream Listings
+// ---------------------------------------------------------------------------
+
+/// Fixed-capacity UTF-8 table name slot for zero-alloc catalog listing.
+@derive(Copy, Eq, Show)
+pub struct TableNameSlot {
+    pub name_utf8: [u8; 64]
+    pub name_len: u64
+}
+
+/// Empty `TableNameSlot` for stack array initialization.
+pub fn TableNameSlot.empty() -> TableNameSlot {
+    TableNameSlot { name_utf8: [0u8; 64], name_len: 0u64 }
+}
+
+/// Fixed-capacity embedded binary stream descriptor for zero-alloc stream listing.
+@derive(Copy, Eq, Show)
+pub struct BinaryStreamSlot {
+    pub name_utf8: [u8; 128]
+    pub name_len: u64
+    pub entry: CfbDirEntry
+}
+
+/// Empty `BinaryStreamSlot` for stack array initialization.
+pub fn BinaryStreamSlot.empty() -> BinaryStreamSlot {
+    BinaryStreamSlot {
+        name_utf8: [0u8; 128],
+        name_len: 0u64,
+        entry: CfbDirEntry {
+            id: 0u32,
+            name_utf16: [0u8; 64],
+            name_utf16_bytes: 0u64,
+            obj_type: CFB_OBJ_UNKNOWN,
+            color: CFB_COLOR_BLACK,
+            left_sibling: CFB_NO_STREAM,
+            right_sibling: CFB_NO_STREAM,
+            child: CFB_NO_STREAM,
+            clsid: [0u8; 16],
+            start_sector: CFB_ENDOFCHAIN,
+            stream_len: 0u64,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `MsiPackageView`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation read-only view over an in-memory `.msi` / `.msm` / `.msp` byte slice.
+@derive(Copy)
+pub struct MsiPackageView {
+    pub cfb: CfbView
+    pub package_type: PackageType
+    pub summary: SummaryInfoView
+    pub string_pool: StringPoolView
+    pub tables_cursor: MsiTableCursor
+    pub columns_cursor: MsiTableCursor
+}
+
+/// Open and validate an MSI package over `[u8]` with default `MsiLimits` (`0` heap allocs).
+pub fn MsiPackageView.open(data: [u8]) -> MsiPackageView fails { MsiError } {
+    MsiPackageView.open_with_limits(data, MsiLimits.default_limits())?
+}
+
+/// Open and validate an MSI package over `[u8]` with explicit `MsiLimits` (`0` heap allocs).
+pub fn MsiPackageView.open_with_limits(
+    data: [u8],
+    limits: MsiLimits,
+) -> MsiPackageView fails { MsiError } {
+    let cfb: CfbView = CfbView.open_with_limits(data, limits)?
+    let package_type: PackageType = PackageType.from_clsid(cfb.root.clsid)?
+    let summary: SummaryInfoView = SummaryInfoView.open(cfb)?
+    let string_pool: StringPoolView = StringPoolView.open(cfb)?
+    let tables_cursor: MsiTableCursor = MsiTableCursor.open_tables_catalog(cfb, string_pool.long_string_refs)?
+    let columns_cursor: MsiTableCursor = MsiTableCursor.open_columns_catalog(cfb, string_pool.long_string_refs)?
+    MsiPackageView {
+        cfb,
+        package_type,
+        summary,
+        string_pool,
+        tables_cursor,
+        columns_cursor,
+    }
+}
+
+/// Database string pool `CodePage`.
+@inline(always)
+pub fn MsiPackageView.codepage(v: MsiPackageView) -> CodePage {
+    v.string_pool.codepage
+}
+
+/// Whether table string references use 24-bit (`3`-byte) encoding.
+@inline(always)
+pub fn MsiPackageView.long_string_refs(v: MsiPackageView) -> bool {
+    v.string_pool.long_string_refs
+}
+
+/// Return `true` if the package contains a `\x05DigitalSignature` stream (`0` allocs).
+pub fn MsiPackageView.has_digital_signature(v: MsiPackageView) -> bool fails { MsiError } {
+    let buf: [u8; 64] = [0u8; 64]
+    let nlen: u64 = ascii_to_utf16le_into(DIGITAL_SIGNATURE_STREAM_NAME, mut buf)?
+    v.cfb.find_root_child_utf16le(buf[0u64..nlen])?.is_some()
+}
+
+priv fn make_table_slot(name: [u8]) -> TableNameSlot fails { MsiError } {
+    if name.len() == 0u64 || name.len() > 64u64 {
+        fail .InvalidTableName
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < name.len() {
+        buf[i] = name[i]
+        i += 1u64
+    }
+    TableNameSlot { name_utf8: buf, name_len: name.len() }
+}
+
+/// Collect all table names (including built-in `_Columns` & `_Tables` plus every table declared
+/// in `_Tables`) into `out`, sorted in exact UTF-8 byte order (matching Rust `BTreeMap` / `tables()`),
+/// rejecting duplicate entries — all with `0` heap allocations.
+pub fn MsiPackageView.list_tables_sorted_into(
+    v: MsiPackageView,
+    offsets: [u32],
+    lens: [u32],
+    mut out: [TableNameSlot],
+) -> u64 fails { MsiError } {
+    let count: u64 = 0u64
+    // Always include built-in catalog tables `_Columns` and `_Tables` (matching `msi 0.11.1`).
+    if out.len() < 2u64 {
+        fail .BufferTooSmall { needed: 2u64, capacity: out.len() }
+    }
+    out[0u64] = make_table_slot(COLUMNS_TABLE_NAME)?
+    out[1u64] = make_table_slot(TABLES_TABLE_NAME)?
+    count = 2u64
+
+    let tmp_name: [u8; 64] = [0u8; 64]
+    let r: u64 = 0u64
+    while r < v.tables_cursor.num_rows {
+        let cell: MsiValueRef = v.tables_cursor.read_cell(v.cfb, r, 0u64)?
+        let .StrRef { id } = cell else {
+            fail .InvalidTableName
+        }
+        let nlen: u64 = v.string_pool.decode_indexed_into(v.cfb, id, offsets, lens, mut tmp_name)?
+        if nlen == 0u64 {
+            fail .InvalidTableName
+        }
+        // Check duplicates against already collected tables.
+        let dup_i: u64 = 0u64
+        while dup_i < count {
+            let el: u64 = out[dup_i].name_len
+            if bytes_eq(out[dup_i].name_utf8[0u64..el], tmp_name[0u64..nlen]) {
+                fail .DuplicateTable
+            }
+            dup_i += 1u64
+        }
+        if count >= out.len() {
+            fail .BufferTooSmall { needed: count + 1u64, capacity: out.len() }
+        }
+        out[count] = make_table_slot(tmp_name[0u64..nlen])?
+        count += 1u64
+        r += 1u64
+    }
+
+    // Insertion sort `out[0..count]` by exact UTF-8 byte order.
+    let si: u64 = 1u64
+    while si < count {
+        let key: TableNameSlot = out[si]
+        let kl: u64 = key.name_len
+        let j: u64 = si
+        while j > 0u64 {
+            let pl: u64 = out[j - 1u64].name_len
+            if compare_bytes(out[j - 1u64].name_utf8[0u64..pl], key.name_utf8[0u64..kl]) <= 0i32 {
+                break
+            }
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        si += 1u64
+    }
+    count
+}
+
+/// Resolve the typed column schema and open a zero-alloc `MsiTableCursor` for `table_name_utf8`.
+///
+/// Populates `col_specs[0..cursor.col_count]` with column names, types, and flags (`0` allocs).
+pub fn MsiPackageView.open_table_cursor_into(
+    v: MsiPackageView,
+    table_name_utf8: [u8],
+    offsets: [u32],
+    lens: [u32],
+    mut col_specs: [ColumnSpec],
+) -> MsiTableCursor fails { MsiError } {
+    if bytes_eq(table_name_utf8, TABLES_TABLE_NAME) {
+        let _ = fill_tables_catalog_specs(mut col_specs)?
+        return v.tables_cursor
+    }
+    if bytes_eq(table_name_utf8, COLUMNS_TABLE_NAME) {
+        let _ = fill_columns_catalog_specs(mut col_specs)?
+        return v.columns_cursor
+    }
+    if col_specs.len() < MAX_TABLE_COLUMNS {
+        fail .BufferTooSmall { needed: MAX_TABLE_COLUMNS, capacity: col_specs.len() }
+    }
+
+    let seen: [bool; 32] = [false; 32]
+    let max_col: u64 = 0u64
+    let found_cols: u64 = 0u64
+    let tbuf: [u8; 64] = [0u8; 64]
+    let cbuf: [u8; 64] = [0u8; 64]
+    let matched_table_ref: u32 = 0u32
+
+    let r: u64 = 0u64
+    while r < v.columns_cursor.num_rows {
+        let tref_cell: MsiValueRef = v.columns_cursor.read_cell(v.cfb, r, 0u64)?
+        let .StrRef { id } = tref_cell else {
+            fail .InvalidTableName
+        }
+        let is_match: bool = if matched_table_ref != 0u32 && id == matched_table_ref {
+            true
+        } else {
+            let tl: u64 = v.string_pool.decode_indexed_into(v.cfb, id, offsets, lens, mut tbuf)?
+            if bytes_eq(tbuf[0u64..tl], table_name_utf8) {
+                matched_table_ref = id
+                true
+            } else {
+                false
+            }
+        }
+        if is_match {
+            let num_cell: MsiValueRef = v.columns_cursor.read_cell(v.cfb, r, 1u64)?
+            let .Int { value: col_num_i32 } = num_cell else {
+                fail .IncompleteColumns
+            }
+            if col_num_i32 < 1i32 || col_num_i32 > 32i32 {
+                fail .IncompleteColumns
+            }
+            let cidx: u64 = (col_num_i32 - 1i32).to_u64()
+            if seen[cidx] {
+                fail .DuplicateColumn
+            }
+            let cname_cell: MsiValueRef = v.columns_cursor.read_cell(v.cfb, r, 2u64)?
+            let .StrRef { id: cname_id } = cname_cell else {
+                fail .InvalidColumnName
+            }
+            let ctype_cell: MsiValueRef = v.columns_cursor.read_cell(v.cfb, r, 3u64)?
+            let .Int { value: type_bits } = ctype_cell else {
+                fail .InvalidColumnBitfield { bits: 0i32 }
+            }
+            let clen: u64 = v.string_pool.decode_indexed_into(v.cfb, cname_id, offsets, lens, mut cbuf)?
+            col_specs[cidx] = ColumnSpec.from_bitfield(cbuf[0u64..clen], type_bits)?
+            seen[cidx] = true
+            found_cols += 1u64
+            if cidx + 1u64 > max_col {
+                max_col = cidx + 1u64
+            }
+        }
+        r += 1u64
+    }
+
+    if found_cols == 0u64 {
+        fail .TableNotFound
+    }
+    if found_cols != max_col {
+        fail .IncompleteColumns
+    }
+    let col_types: [ColumnType; 32] = [.Int16; 32]
+    let ci: u64 = 0u64
+    while ci < found_cols {
+        if !seen[ci] {
+            fail .IncompleteColumns
+        }
+        col_types[ci] = col_specs[ci].col_type
+        ci += 1u64
+    }
+    MsiTableCursor.open(
+        v.cfb,
+        table_name_utf8,
+        col_types[0u64..found_cols],
+        v.string_pool.long_string_refs,
+    )?
+}
+
+/// List all non-table, non-special embedded binary streams sorted alphabetically in UTF-8
+/// byte order (`0` heap allocations).
+pub fn MsiPackageView.list_binary_streams_sorted_into(
+    v: MsiPackageView,
+    mut out: [BinaryStreamSlot],
+) -> u64 fails { MsiError } {
+    let it: CfbRootChildIter = CfbRootChildIter.new(v.cfb)?
+    let count: u64 = 0u64
+    let tmp_utf8: [u8; 128] = [0u8; 128]
+
+    loop {
+        let .Some(entry) = it.next(v.cfb)? else { break }
+        if entry.obj_type != CFB_OBJ_STREAM {
+            continue
+        }
+        let raw_u16: [u8] = entry.name_utf16[0u64..entry.name_utf16_bytes]
+        if is_special_cfb_stream_utf16le(raw_u16) {
+            continue
+        }
+        let dec: (u64, bool) = decode_stream_name_utf16le_into(raw_u16, mut tmp_utf8)?
+        if dec.1 {
+            // Table stream (`\u{4840}` prefix) — not a user binary stream.
+            continue
+        }
+        if count >= out.len() {
+            fail .BufferTooSmall { needed: count + 1u64, capacity: out.len() }
+        }
+        let nbuf: [u8; 128] = [0u8; 128]
+        let i: u64 = 0u64
+        while i < dec.0 {
+            nbuf[i] = tmp_utf8[i]
+            i += 1u64
+        }
+        out[count] = BinaryStreamSlot {
+            name_utf8: nbuf,
+            name_len: dec.0,
+            entry,
+        }
+        count += 1u64
+    }
+
+    // Insertion sort by decoded UTF-8 stream name.
+    let si: u64 = 1u64
+    while si < count {
+        let key: BinaryStreamSlot = out[si]
+        let kl: u64 = key.name_len
+        let j: u64 = si
+        while j > 0u64 {
+            let pl: u64 = out[j - 1u64].name_len
+            if compare_bytes(out[j - 1u64].name_utf8[0u64..pl], key.name_utf8[0u64..kl]) <= 0i32 {
+                break
+            }
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        si += 1u64
+    }
+    count
+}
+
+/// Find an embedded binary stream by its decoded UTF-8 name (`0` heap allocations).
+pub fn MsiPackageView.find_binary_stream(
+    v: MsiPackageView,
+    stream_name_utf8: [u8],
+) -> Option<CfbDirEntry> fails { MsiError } {
+    let enc_u16: [u8; 64] = [0u8; 64]
+    let elen: u64 = encode_stream_name_utf16le_into(stream_name_utf8, false, mut enc_u16)?
+    let opt: Option<CfbDirEntry> = v.cfb.find_root_child_utf16le(enc_u16[0u64..elen])?
+    if opt is .Some(e) {
+        if e.obj_type == CFB_OBJ_STREAM {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Owned `MsiPackage`
+// ---------------------------------------------------------------------------
+
+/// Owned table schema metadata inside an `MsiPackage`.
+@derive(Eq, Show)
+pub struct MsiTableSchema {
+    pub name: str
+    pub columns: Vec<Column>
+}
+
+/// Owned database row (`values[i]` corresponds to `columns[i]`).
+@derive(Eq, Show)
+pub struct MsiRow {
+    pub values: Vec<MsiValue>
+}
+
+/// Owned embedded binary stream entry (`name` + raw payload bytes).
+@derive(Eq, Show)
+pub struct MsiBinaryStream {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// High-level owned Windows Installer package parsed from `[u8]`.
+pub struct MsiPackage {
+    pub package_type: PackageType
+    pub summary_info: SummaryInfo
+    pub string_pool: StringPool
+    pub tables: Vec<MsiTableSchema>
+    pub table_rows: Vec<Vec<MsiRow>>
+    pub binary_streams: Vec<MsiBinaryStream>
+    pub has_digital_signature: bool
+}
+
+/// Parse an entire `.msi` / `.msm` / `.msp` image into an owned `MsiPackage`.
+pub fn MsiPackage.open(data: [u8]) -> MsiPackage fails { MsiError } {
+    MsiPackage.open_with_limits(data, MsiLimits.default_limits())?
+}
+
+/// Parse an entire `.msi` / `.msm` / `.msp` image with explicit `MsiLimits`.
+pub fn MsiPackage.open_with_limits(data: [u8], limits: MsiLimits) -> MsiPackage fails { MsiError } {
+    let view: MsiPackageView = MsiPackageView.open_with_limits(data, limits)?
+
+    // Parse owned SummaryInfo.
+    let sname_u16: [u8; 64] = [0u8; 64]
+    let snlen: u64 = ascii_to_utf16le_into(SUMMARY_INFO_STREAM_NAME, mut sname_u16)?
+    let .Some(sum_entry) = view.cfb.find_root_child_utf16le(sname_u16[0u64..snlen])? else {
+        fail .MissingSummaryInfo
+    }
+    let sum_bytes: Vec<u8> = view.cfb.read_stream_vec(sum_entry)?
+    let summary_info: SummaryInfo = SummaryInfo.parse_bytes(sum_bytes.view_of())?
+
+    // Parse owned StringPool.
+    let sp_name: [u8; 64] = [0u8; 64]
+    let sp_nlen: u64 = encode_stream_name_utf16le_into(STRING_POOL_TABLE_NAME, true, mut sp_name)?
+    let .Some(sp_entry) = view.cfb.find_root_child_utf16le(sp_name[0u64..sp_nlen])? else {
+        fail .MissingStringPool
+    }
+    let sd_nlen: u64 = encode_stream_name_utf16le_into(STRING_DATA_TABLE_NAME, true, mut sp_name)?
+    let .Some(sd_entry) = view.cfb.find_root_child_utf16le(sp_name[0u64..sd_nlen])? else {
+        fail .MissingStringData
+    }
+    let sp_raw: Vec<u8> = view.cfb.read_stream_vec(sp_entry)?
+    let sd_raw: Vec<u8> = view.cfb.read_stream_vec(sd_entry)?
+    let string_pool: StringPool = StringPool.parse_bytes(sp_raw.view_of(), sd_raw.view_of(), limits)?
+
+    // Read `_Tables` and `_Columns` using owned string_pool (supports arbitrarily many strings!).
+    let table_names: Vec<str> = Vec.new<str>()
+    table_names.push(COLUMNS_TABLE_NAME.clone())
+    table_names.push(TABLES_TABLE_NAME.clone())
+    let skey: [u8; 16] = [
+        0x4Du8, 0x53u8, 0x49u8, 0x5Fu8, 0x54u8, 0x42u8, 0x4Cu8, 0x53u8,
+        0x32u8, 0x33u8, 0x30u8, 0x00u8, 0x99u8, 0x66u8, 0x11u8, 0xEEu8,
+    ]
+    let seen_tables: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(
+        std.crypto.SipKey.from_bytes(skey),
+    )
+    seen_tables.insert(COLUMNS_TABLE_NAME.clone(), true)
+    seen_tables.insert(TABLES_TABLE_NAME.clone(), true)
+
+    let tr: u64 = 0u64
+    while tr < view.tables_cursor.num_rows {
+        let cell: MsiValueRef = view.tables_cursor.read_cell(view.cfb, tr, 0u64)?
+        let .StrRef { id } = cell else { fail .InvalidTableName }
+        let tname: str = string_pool.get_str(id).to_owned()
+        if tname.is_empty() {
+            fail .InvalidTableName
+        }
+        if seen_tables.contains(tname) {
+            fail .DuplicateTable
+        }
+        seen_tables.insert(tname.clone(), true)
+        table_names.push(move tname)
+        tr += 1u64
+    }
+
+    // Sort table names in canonical UTF-8 byte order.
+    let n_tables: u64 = table_names.len()
+    let ti: u64 = 1u64
+    while ti < n_tables {
+        let j: u64 = ti
+        while j > 0u64 {
+            if compare_bytes(table_names[j - 1u64], table_names[j]) <= 0i32 {
+                break
+            }
+            let a: str = table_names[j - 1u64].clone()
+            let b: str = table_names[j].clone()
+            table_names[j - 1u64] = move b
+            table_names[j] = move a
+            j -= 1u64
+        }
+        ti += 1u64
+    }
+
+    // Build schemas and materialize rows for every table in sorted order.
+    let tables: Vec<MsiTableSchema> = Vec.with_capacity<MsiTableSchema>(n_tables)
+    let table_rows: Vec<Vec<MsiRow>> = Vec.with_capacity<Vec<MsiRow>>(n_tables)
+
+    // Pre-validate that every `_Columns` row references a declared table in `_Tables`.
+    let cr_chk: u64 = 0u64
+    while cr_chk < view.columns_cursor.num_rows {
+        let c0: MsiValueRef = view.columns_cursor.read_cell(view.cfb, cr_chk, 0u64)?
+        let .StrRef { id } = c0 else { fail .InvalidTableName }
+        let tn: view str = string_pool.get_str(id)
+        if !seen_tables.contains(tn) {
+            fail .UnknownTableInColumns
+        }
+        cr_chk += 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < n_tables {
+        let tname: view str = table_names[k]
+        let cols: Vec<Column> = Vec.new<Column>()
+        let cursor: MsiTableCursor = if tname == TABLES_TABLE_NAME {
+            cols.push(Column.with_flags("Name", .Str { max_len: 64u16 }, ColumnFlags.pk()))
+            view.tables_cursor
+        } else if tname == COLUMNS_TABLE_NAME {
+            cols.push(Column.with_flags("Table", .Str { max_len: 64u16 }, ColumnFlags.pk()))
+            cols.push(Column.with_flags("Number", .Int16, ColumnFlags.pk()))
+            cols.push(Column.with_flags("Name", .Str { max_len: 64u16 }, ColumnFlags.none()))
+            cols.push(Column.with_flags("Type", .Int16, ColumnFlags.none()))
+            view.columns_cursor
+        } else {
+            let specs: [ColumnSpec; 32] = [ColumnSpec.empty(); 32]
+            let seen_c: [bool; 32] = [false; 32]
+            let max_c: u64 = 0u64
+            let found_c: u64 = 0u64
+            let cr: u64 = 0u64
+            while cr < view.columns_cursor.num_rows {
+                let c0: MsiValueRef = view.columns_cursor.read_cell(view.cfb, cr, 0u64)?
+                let .StrRef { id: tid } = c0 else { fail .InvalidTableName }
+                if string_pool.get_str(tid) == tname {
+                    let .Int { value: cnum } = view.columns_cursor.read_cell(view.cfb, cr, 1u64)? else {
+                        fail .IncompleteColumns
+                    }
+                    if cnum < 1i32 || cnum > 32i32 {
+                        fail .IncompleteColumns
+                    }
+                    let cidx: u64 = (cnum - 1i32).to_u64()
+                    if seen_c[cidx] {
+                        fail .DuplicateColumn
+                    }
+                    let .StrRef { id: cnid } = view.columns_cursor.read_cell(view.cfb, cr, 2u64)? else {
+                        fail .InvalidColumnName
+                    }
+                    let .Int { value: bits } = view.columns_cursor.read_cell(view.cfb, cr, 3u64)? else {
+                        fail .InvalidColumnBitfield { bits: 0i32 }
+                    }
+                    specs[cidx] = ColumnSpec.from_bitfield(string_pool.get_str(cnid), bits)?
+                    seen_c[cidx] = true
+                    found_c += 1u64
+                    if cidx + 1u64 > max_c {
+                        max_c = cidx + 1u64
+                    }
+                }
+                cr += 1u64
+            }
+            if found_c == 0u64 || found_c != max_c {
+                fail .IncompleteColumns
+            }
+            let ctypes: [ColumnType; 32] = [.Int16; 32]
+            let ci: u64 = 0u64
+            while ci < found_c {
+                if !seen_c[ci] {
+                    fail .IncompleteColumns
+                }
+                let sp: ColumnSpec = specs[ci]
+                let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp.name_len)
+                nb.push_bytes(sp.name_utf8[0u64..sp.name_len])
+                let cname: str = nb.to_str() catch { std.Malformed { .. } => fail .InvalidUtf8 }
+                cols.push(Column.with_flags(
+                    cname,
+                    sp.col_type,
+                    ColumnFlags {
+                        is_nullable: sp.is_nullable,
+                        is_localizable: sp.is_localizable,
+                        is_primary_key: sp.is_primary_key,
+                    },
+                ))
+                ctypes[ci] = sp.col_type
+                ci += 1u64
+            }
+            MsiTableCursor.open(view.cfb, tname, ctypes[0u64..found_c], string_pool.long_string_refs)?
+        }
+
+        // Materialize rows for this table.
+        let rows: Vec<MsiRow> = Vec.with_capacity<MsiRow>(cursor.num_rows)
+        let ri: u64 = 0u64
+        while ri < cursor.num_rows {
+            let vals: Vec<MsiValue> = Vec.with_capacity<MsiValue>(cursor.col_count)
+            let ci: u64 = 0u64
+            while ci < cursor.col_count {
+                let vref: MsiValueRef = cursor.read_cell(view.cfb, ri, ci)?
+                let v: MsiValue = match vref {
+                    .Null => .Null,
+                    .Int { value } => .Int { value },
+                    .StrRef { id } => .Str { value: string_pool.get_str(id).to_owned() },
+                    .Binary => .Binary,
+                }
+                vals.push(move v)
+                ci += 1u64
+            }
+            rows.push(MsiRow { values: move vals })
+            ri += 1u64
+        }
+
+        tables.push(MsiTableSchema { name: tname.to_owned(), columns: move cols })
+        table_rows.push(move rows)
+        k += 1u64
+    }
+
+    // Collect all non-table embedded binary streams in sorted UTF-8 order.
+    let binary_streams: Vec<MsiBinaryStream> = Vec.new<MsiBinaryStream>()
+    let it: CfbRootChildIter = CfbRootChildIter.new(view.cfb)?
+    let name_buf: [u8; 128] = [0u8; 128]
+    loop {
+        let .Some(entry) = it.next(view.cfb)? else { break }
+        if entry.obj_type != CFB_OBJ_STREAM {
+            continue
+        }
+        let raw_u16: [u8] = entry.name_utf16[0u64..entry.name_utf16_bytes]
+        if is_special_cfb_stream_utf16le(raw_u16) {
+            continue
+        }
+        let dec: (u64, bool) = decode_stream_name_utf16le_into(raw_u16, mut name_buf)?
+        if dec.1 {
+            continue
+        }
+        let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dec.0)
+        nb.push_bytes(name_buf[0u64..dec.0])
+        let sname: str = nb.to_str() catch { std.Malformed { .. } => fail .InvalidUtf8 }
+        let payload: Vec<u8> = view.cfb.read_stream_vec(entry)?
+        binary_streams.push(MsiBinaryStream { name: move sname, data: move payload })
+    }
+    // Sort binary_streams by name.
+    let bcnt: u64 = binary_streams.len()
+    let bi: u64 = 1u64
+    while bi < bcnt {
+        let j: u64 = bi
+        while j > 0u64 {
+            if compare_bytes(binary_streams[j - 1u64].name, binary_streams[j].name) <= 0i32 {
+                break
+            }
+            let tmp: MsiBinaryStream = std.Vec.replace(
+                mut binary_streams,
+                j,
+                MsiBinaryStream { name: "", data: Vec.new<u8>() },
+            ) catch { std.NotFound => fail .InvalidWriterInput }
+            let prev: MsiBinaryStream = std.Vec.replace(
+                mut binary_streams,
+                j - 1u64,
+                move tmp,
+            ) catch { std.NotFound => fail .InvalidWriterInput }
+            let _ = std.Vec.replace(mut binary_streams, j, move prev) catch {
+                std.NotFound => fail .InvalidWriterInput
+            }
+            j -= 1u64
+        }
+        bi += 1u64
+    }
+
+    let has_sig: bool = view.has_digital_signature()?
+    MsiPackage {
+        package_type: view.package_type,
+        summary_info,
+        string_pool,
+        tables,
+        table_rows,
+        binary_streams,
+        has_digital_signature: has_sig,
+    }
+}
+
+/// Find the index of table `name`, if present.
+pub fn MsiPackage.table_index(pkg: MsiPackage, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = pkg.tables.len()
+    while i < n {
+        if pkg.tables[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return `true` if `pkg` contains a table named `name`.
+pub fn MsiPackage.has_table(pkg: MsiPackage, name: str) -> bool {
+    pkg.table_index(name).is_some()
+}
+
+/// Borrow the schema for table `name`, if present.
+pub fn MsiPackage.get_table(pkg: MsiPackage, name: str) -> Option<view MsiTableSchema> {
+    let .Some(idx) = pkg.table_index(name) else {
+        return .None
+    }
+    pkg.tables.get_view(idx)
+}
+
+/// Borrow all materialized rows of table `name`.
+pub fn MsiPackage.rows_of(pkg: MsiPackage, name: str) -> view Vec<MsiRow> fails { MsiError } {
+    let .Some(idx) = pkg.table_index(name) else {
+        fail .TableNotFound
+    }
+    let .Some(rows) = pkg.table_rows.get_view(idx) else {
+        fail .TableNotFound
+    }
+    rows
+}
+
+/// Return `true` if `pkg` contains an embedded binary stream named `name`.
+pub fn MsiPackage.has_stream(pkg: MsiPackage, name: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = pkg.binary_streams.len()
+    while i < n {
+        if pkg.binary_streams[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Borrow the bytes of embedded binary stream `name`.
+pub fn MsiPackage.stream_bytes(pkg: MsiPackage, name: str) -> [u8] fails { MsiError } {
+    let i: u64 = 0u64
+    let n: u64 = pkg.binary_streams.len()
+    while i < n {
+        if pkg.binary_streams[i].name == name {
+            return pkg.binary_streams[i].data.view_of()
+        }
+        i += 1u64
+    }
+    fail .StreamNotFound
+}

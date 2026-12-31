@@ -1,0 +1,648 @@
+/// Error taxonomy, anti-DoS validation limits, overflow-safe little-endian helpers,
+/// and pure-Blood Windows CodePage codecs (UTF-8, Windows-1252, ISO-8859-1, US-ASCII).
+namespace msi_installer
+
+// ---------------------------------------------------------------------------
+// Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// All errors returned by `msi_installer` readers, cursors, and writers.
+@derive(Copy, Eq, Show)
+pub enum MsiError {
+    /// Input buffer ended before the expected number of bytes.
+    Truncated { needed: u64, available: u64 }
+    /// Checked unsigned integer arithmetic overflowed.
+    IntegerOverflow
+    /// Missing or invalid MS-CFB / OLE2 8-byte file signature.
+    InvalidCfbMagic
+    /// Unsupported MS-CFB major version (expected 3 or 4).
+    UnsupportedCfbVersion { major: u16 }
+    /// Invalid MS-CFB byte-order mark (expected `0xFFFE`).
+    InvalidByteOrder { found: u16 }
+    /// Invalid CFB sector shift for the declared major version.
+    InvalidSectorShift { shift: u16 }
+    /// Invalid CFB mini-sector shift (expected `6` = 64 bytes).
+    InvalidMiniSectorShift { shift: u16 }
+    /// Invalid CFB mini-stream cutoff (expected `4096`).
+    InvalidMiniStreamCutoff { cutoff: u32 }
+    /// Sector or mini-sector index out of range or reserved.
+    InvalidSector { sector: u32 }
+    /// Cycle detected while traversing a FAT, DIFAT, or MiniFAT chain.
+    FatCycle { sector: u32 }
+    /// Malformed CFB directory entry record.
+    InvalidDirEntry { entry_id: u32 }
+    /// Cycle or excessive depth in CFB directory Red-Black tree.
+    DirCycle { entry_id: u32 }
+    /// Stream or table name is empty, too long after 6-bit encoding, or invalid.
+    InvalidStreamName
+    /// Root Storage CLSID is not a recognized Windows Installer package type.
+    UnrecognizedPackageClsid
+    /// Mandatory `\x05SummaryInformation` stream is missing.
+    MissingSummaryInfo
+    /// Malformed OLE Property Set header, section, or property value.
+    InvalidPropertySet
+    /// Unsupported OLE Property Set value variant type.
+    UnsupportedPropertyType { type_id: u32 }
+    /// Property Set FMTID does not match the SummaryInformation GUID.
+    InvalidSummaryFormatId
+    /// Mandatory `_StringPool` stream is missing.
+    MissingStringPool
+    /// Mandatory `_StringData` stream is missing.
+    MissingStringData
+    /// Unsupported or unknown Windows CodePage identifier.
+    UnknownCodePage { id: u32 }
+    /// String pool reference `0` or out of bounds (`> num_strings`).
+    InvalidStringRef { id: u32 }
+    /// Corrupt `_StringPool` or `_StringData` length mismatch.
+    CorruptStringPool
+    /// Invalid `_Columns.Type` bitfield encoding.
+    InvalidColumnBitfield { bits: i32 }
+    /// Duplicate table name in `_Tables` or writer.
+    DuplicateTable
+    /// Duplicate column index or column name within a table.
+    DuplicateColumn
+    /// `_Columns` references a table not declared in `_Tables`.
+    UnknownTableInColumns
+    /// Table columns are empty or not numbered `1..=N` contiguously.
+    IncompleteColumns
+    /// Table row count exceeds Windows Installer maximum (`65536`).
+    TooManyRows { rows: u64 }
+    /// Table stream byte length is misaligned with row width.
+    RowDataTruncated { expected: u64, available: u64 }
+    /// Invalid MSI table identifier name.
+    InvalidTableName
+    /// Invalid MSI column identifier name.
+    InvalidColumnName
+    /// Cell value type does not match column definition or nullability.
+    InvalidValueType { col_index: u64 }
+    /// Integer value out of range for `Int16` (`-32767..=32767`) or `Int32` (`-2147483647..=2147483647`).
+    InvalidIntRange { value: i32 }
+    /// Duplicate primary key detected during row insertion.
+    DuplicatePrimaryKey
+    /// Caller-supplied output buffer is too small.
+    BufferTooSmall { needed: u64, capacity: u64 }
+    /// Requested embedded binary stream does not exist.
+    StreamNotFound
+    /// Requested database table does not exist.
+    TableNotFound
+    /// Invalid UTF-8 sequence where UTF-8 was required.
+    InvalidUtf8
+    /// Invalid writer configuration or input argument.
+    InvalidWriterInput
+    /// Anti-DoS limit configured in `MsiLimits` was exceeded.
+    LimitsExceeded
+}
+
+// ---------------------------------------------------------------------------
+// Anti-DoS Validation Limits
+// ---------------------------------------------------------------------------
+
+/// Configurable safety bounds enforced during MSI parsing to reject hostile inputs.
+@derive(Copy, Eq, Show)
+pub struct MsiLimits {
+    /// Maximum sectors traversed in a single FAT / MiniFAT / DIFAT chain.
+    pub max_fat_chain_steps: u64
+    /// Maximum CFB directory entries scanned.
+    pub max_dir_entries: u64
+    /// Maximum entries permitted in `_StringPool`.
+    pub max_strings: u64
+    /// Maximum rows permitted per database table (MSI spec ceiling is `65536`).
+    pub max_rows_per_table: u64
+    /// Maximum columns permitted per database table (MSI spec ceiling is `32`).
+    pub max_columns_per_table: u64
+    /// Maximum byte size permitted when reading a single stream into memory.
+    pub max_stream_bytes: u64
+}
+
+/// Default conservative `MsiLimits` suitable for untrusted `.msi`/`.msm`/`.msp` inputs.
+pub fn MsiLimits.default_limits() -> MsiLimits {
+    MsiLimits {
+        max_fat_chain_steps: 262_144u64,
+        max_dir_entries: 65_536u64,
+        max_strings: 1_048_576u64,
+        max_rows_per_table: 65_536u64,
+        max_columns_per_table: 32u64,
+        max_stream_bytes: 134_217_728u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Little-Endian Byte Helpers
+// ---------------------------------------------------------------------------
+
+/// Checked unsigned addition (`a + b`) failing with `IntegerOverflow`.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { MsiError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked unsigned multiplication (`a * b`) failing with `IntegerOverflow`.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { MsiError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Ensure `[off .. off + need)` is within `buf.len()`.
+@inline(always)
+pub fn require_range(buf_len: u64, off: u64, need: u64) -> () fails { MsiError } {
+    let end: u64 = checked_add_u64(off, need)?
+    if end > buf_len {
+        fail .Truncated { needed: end, available: buf_len }
+    }
+    ()
+}
+
+/// Read little-endian `u16` from `buf` at `off`.
+@inline(always)
+pub fn read_u16_le(buf: [u8], off: u64) -> u16 fails { MsiError } {
+    require_range(buf.len(), off, 2u64)?
+    let b0: u16 = buf[off].to_u16()
+    let b1: u16 = buf[off + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+/// Read little-endian `i16` from `buf` at `off`.
+@inline(always)
+pub fn read_i16_le(buf: [u8], off: u64) -> i16 fails { MsiError } {
+    read_u16_le(buf, off)?.to_i16()
+}
+
+/// Read little-endian `u32` from `buf` at `off`.
+@inline(always)
+pub fn read_u32_le(buf: [u8], off: u64) -> u32 fails { MsiError } {
+    require_range(buf.len(), off, 4u64)?
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1u64].to_u32()
+    let b2: u32 = buf[off + 2u64].to_u32()
+    let b3: u32 = buf[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Read little-endian `i32` from `buf` at `off`.
+@inline(always)
+pub fn read_i32_le(buf: [u8], off: u64) -> i32 fails { MsiError } {
+    read_u32_le(buf, off)?.to_i32()
+}
+
+/// Read little-endian `u64` from `buf` at `off`.
+@inline(always)
+pub fn read_u64_le(buf: [u8], off: u64) -> u64 fails { MsiError } {
+    let lo: u64 = read_u32_le(buf, off)?.to_u64()
+    let hi: u64 = read_u32_le(buf, off + 4u64)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Write little-endian `u16` into `dst` at `off`.
+@inline(always)
+pub fn write_u16_le(mut dst: [u8], off: u64, v: u16) -> () fails { MsiError } {
+    require_range(dst.len(), off, 2u64)?
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+    ()
+}
+
+/// Write little-endian `u32` into `dst` at `off`.
+@inline(always)
+pub fn write_u32_le(mut dst: [u8], off: u64, v: u32) -> () fails { MsiError } {
+    require_range(dst.len(), off, 4u64)?
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+    ()
+}
+
+/// Write little-endian `u64` into `dst` at `off`.
+@inline(always)
+pub fn write_u64_le(mut dst: [u8], off: u64, v: u64) -> () fails { MsiError } {
+    write_u32_le(mut dst, off, (v & 0xFFFF_FFFFu64).to_u32())?
+    write_u32_le(mut dst, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())?
+    ()
+}
+
+/// Lexicographical byte-slice comparison (`-1`, `0`, `1`), matching UTF-8 `BTreeMap` order.
+pub fn compare_bytes(a: [u8], b: [u8]) -> i32 {
+    let al: u64 = a.len()
+    let bl: u64 = b.len()
+    let n: u64 = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if al < bl {
+        -1i32
+    } else if al > bl {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Exact byte-slice equality helper.
+@inline(always)
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Windows CodePage Codec (UTF-8, Windows-1252, ISO-8859-1, US-ASCII, etc.)
+// ---------------------------------------------------------------------------
+
+/// Windows code pages supported by MSI string pools and SummaryInformation property sets.
+@derive(Copy, Eq, Show)
+pub enum CodePage {
+    /// UTF-8 (Windows code page `65001`, also default for `0`).
+    Utf8
+    /// Windows-1252 Western European Latin-1 (`1252`).
+    Windows1252
+    /// US-ASCII (`20127`).
+    UsAscii
+    /// ISO-8859-1 Latin-1 (`28591`, decoded compatibly with WHATWG/Windows-1252).
+    Iso88591
+    /// Windows-1250 Central European (`1250`).
+    Windows1250
+    /// Windows-1251 Cyrillic (`1251`).
+    Windows1251
+    /// Windows-1253 Greek (`1253`).
+    Windows1253
+    /// Windows-1254 Turkish (`1254`).
+    Windows1254
+    /// Windows-1255 Hebrew (`1255`).
+    Windows1255
+    /// Windows-1256 Arabic (`1256`).
+    Windows1256
+    /// Windows-1257 Baltic (`1257`).
+    Windows1257
+    /// Windows-1258 Vietnamese (`1258`).
+    Windows1258
+    /// Mac OS Roman (`10000`).
+    MacintoshRoman
+}
+
+/// Resolve a Windows code page numeric ID (`0` defaults to `Utf8`).
+pub fn CodePage.from_id(id: u32) -> CodePage fails { MsiError } {
+    if id == 0u32 || id == 65001u32 {
+        .Utf8
+    } else if id == 1252u32 {
+        .Windows1252
+    } else if id == 20127u32 {
+        .UsAscii
+    } else if id == 28591u32 {
+        .Iso88591
+    } else if id == 1250u32 {
+        .Windows1250
+    } else if id == 1251u32 {
+        .Windows1251
+    } else if id == 1253u32 {
+        .Windows1253
+    } else if id == 1254u32 {
+        .Windows1254
+    } else if id == 1255u32 {
+        .Windows1255
+    } else if id == 1256u32 {
+        .Windows1256
+    } else if id == 1257u32 {
+        .Windows1257
+    } else if id == 1258u32 {
+        .Windows1258
+    } else if id == 10000u32 {
+        .MacintoshRoman
+    } else {
+        fail .UnknownCodePage { id }
+    }
+}
+
+/// Return the canonical Windows code page ID.
+@inline(always)
+pub fn CodePage.id(cp: CodePage) -> u32 {
+    match cp {
+        .Utf8 => 65001u32,
+        .Windows1252 => 1252u32,
+        .UsAscii => 20127u32,
+        .Iso88591 => 28591u32,
+        .Windows1250 => 1250u32,
+        .Windows1251 => 1251u32,
+        .Windows1253 => 1253u32,
+        .Windows1254 => 1254u32,
+        .Windows1255 => 1255u32,
+        .Windows1256 => 1256u32,
+        .Windows1257 => 1257u32,
+        .Windows1258 => 1258u32,
+        .MacintoshRoman => 10000u32,
+    }
+}
+
+/// Windows-1252 `0x80..=0x9F` code point mapping table (WHATWG / `encoding_rs::WINDOWS_1252`).
+priv const CP1252_80_9F: [u32; 32] = [
+    0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+    0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+]
+
+/// Append one Unicode scalar value (`u32`) as UTF-8 into `dst` starting at `pos`, returning new `pos`.
+@inline
+pub fn encode_utf8_char_into(cp: u32, mut dst: [u8], pos: u64) -> u64 fails { MsiError } {
+    let cap: u64 = dst.len()
+    if cp < 0x80u32 {
+        if pos + 1u64 > cap {
+            fail .BufferTooSmall { needed: pos + 1u64, capacity: cap }
+        }
+        dst[pos] = cp.to_u8()
+        pos + 1u64
+    } else if cp < 0x800u32 {
+        if pos + 2u64 > cap {
+            fail .BufferTooSmall { needed: pos + 2u64, capacity: cap }
+        }
+        dst[pos] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 2u64
+    } else if cp < 0x10000u32 {
+        if pos + 3u64 > cap {
+            fail .BufferTooSmall { needed: pos + 3u64, capacity: cap }
+        }
+        dst[pos] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[pos + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 3u64
+    } else {
+        if pos + 4u64 > cap {
+            fail .BufferTooSmall { needed: pos + 4u64, capacity: cap }
+        }
+        dst[pos] = (0xF0u32 | (cp >> 18u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        dst[pos + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[pos + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 4u64
+    }
+}
+
+/// Decode one UTF-8 scalar value from `src` at `pos`, returning `(codepoint, next_pos)`.
+/// Invalid byte sequences yield U+FFFD and advance by 1 byte.
+pub fn decode_utf8_char_lossy(src: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = src.len()
+    let b0: u32 = src[pos].to_u32()
+    if b0 < 0x80u32 {
+        return (b0, pos + 1u64)
+    }
+    if b0 >= 0xC2u32 && b0 <= 0xDFu32 && pos + 1u64 < n {
+        let b1: u32 = src[pos + 1u64].to_u32()
+        if (b1 & 0xC0u32) == 0x80u32 {
+            let cp: u32 = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+            return (cp, pos + 2u64)
+        }
+    } else if b0 >= 0xE0u32 && b0 <= 0xEFu32 && pos + 2u64 < n {
+        let b1: u32 = src[pos + 1u64].to_u32()
+        let b2: u32 = src[pos + 2u64].to_u32()
+        if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 {
+            let cp: u32 = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+            if cp >= 0x800u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+                return (cp, pos + 3u64)
+            }
+        }
+    } else if b0 >= 0xF0u32 && b0 <= 0xF4u32 && pos + 3u64 < n {
+        let b1: u32 = src[pos + 1u64].to_u32()
+        let b2: u32 = src[pos + 2u64].to_u32()
+        let b3: u32 = src[pos + 3u64].to_u32()
+        if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 && (b3 & 0xC0u32) == 0x80u32 {
+            let cp: u32 = ((b0 & 0x07u32) << 18u32)
+                | ((b1 & 0x3Fu32) << 12u32)
+                | ((b2 & 0x3Fu32) << 6u32)
+                | (b3 & 0x3Fu32)
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return (cp, pos + 4u64)
+            }
+        }
+    }
+    (0xFFFDu32, pos + 1u64)
+}
+
+/// Zero-allocation decode from `cp`-encoded bytes `src` into UTF-8 buffer `dst`.
+/// Returns the number of UTF-8 bytes written.
+pub fn CodePage.decode_into(cp: CodePage, src: [u8], mut dst: [u8]) -> u64 fails { MsiError } {
+    let n: u64 = src.len()
+    match cp {
+        .Utf8 => {
+            // Fast path: check if valid ASCII/UTF-8 and copy directly.
+            let ascii_ok: bool = true
+            let i: u64 = 0u64
+            while i < n {
+                if src[i] >= 0x80u8 {
+                    ascii_ok = false
+                    break
+                }
+                i += 1u64
+            }
+            if ascii_ok {
+                if n > dst.len() {
+                    fail .BufferTooSmall { needed: n, capacity: dst.len() }
+                }
+                let j: u64 = 0u64
+                while j < n {
+                    dst[j] = src[j]
+                    j += 1u64
+                }
+                return n
+            }
+            let pos: u64 = 0u64
+            let out_len: u64 = 0u64
+            while pos < n {
+                let pair: (u32, u64) = decode_utf8_char_lossy(src, pos)
+                out_len = encode_utf8_char_into(pair.0, mut dst, out_len)?
+                pos = pair.1
+            }
+            out_len
+        }
+        .UsAscii => {
+            let out_len: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                let b: u8 = src[i]
+                if b < 0x80u8 {
+                    out_len = encode_utf8_char_into(b.to_u32(), mut dst, out_len)?
+                } else {
+                    out_len = encode_utf8_char_into(0xFFFDu32, mut dst, out_len)?
+                }
+                i += 1u64
+            }
+            out_len
+        }
+        .Windows1252 | .Iso88591 => {
+            let out_len: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                let b: u32 = src[i].to_u32()
+                let u: u32 = if b >= 0x80u32 && b <= 0x9Fu32 {
+                    CP1252_80_9F[(b - 0x80u32).to_u64()]
+                } else {
+                    b
+                }
+                out_len = encode_utf8_char_into(u, mut dst, out_len)?
+                i += 1u64
+            }
+            out_len
+        }
+        _ => {
+            // Single-byte Latin fallback: map ASCII 0..0x7F directly, high bytes as Latin-1.
+            let out_len: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                let b: u32 = src[i].to_u32()
+                out_len = encode_utf8_char_into(b, mut dst, out_len)?
+                i += 1u64
+            }
+            out_len
+        }
+    }
+}
+
+/// Decode `cp`-encoded bytes `src` into an owned UTF-8 `str`.
+pub fn CodePage.decode_to_str(cp: CodePage, src: [u8]) -> str fails { MsiError } {
+    let n: u64 = src.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let tmp: [u8; 4] = [0u8; 4]
+    match cp {
+        .Utf8 => {
+            let pos: u64 = 0u64
+            while pos < n {
+                let pair: (u32, u64) = decode_utf8_char_lossy(src, pos)
+                let written: u64 = encode_utf8_char_into(pair.0, mut tmp, 0u64)?
+                out.push_bytes(tmp[0u64..written])
+                pos = pair.1
+            }
+        }
+        .UsAscii => {
+            let i: u64 = 0u64
+            while i < n {
+                let u: u32 = if src[i] < 0x80u8 { src[i].to_u32() } else { 0xFFFDu32 }
+                let written: u64 = encode_utf8_char_into(u, mut tmp, 0u64)?
+                out.push_bytes(tmp[0u64..written])
+                i += 1u64
+            }
+        }
+        .Windows1252 | .Iso88591 => {
+            let i: u64 = 0u64
+            while i < n {
+                let b: u32 = src[i].to_u32()
+                let u: u32 = if b >= 0x80u32 && b <= 0x9Fu32 {
+                    CP1252_80_9F[(b - 0x80u32).to_u64()]
+                } else {
+                    b
+                }
+                let written: u64 = encode_utf8_char_into(u, mut tmp, 0u64)?
+                out.push_bytes(tmp[0u64..written])
+                i += 1u64
+            }
+        }
+        _ => {
+            let i: u64 = 0u64
+            while i < n {
+                let written: u64 = encode_utf8_char_into(src[i].to_u32(), mut tmp, 0u64)?
+                out.push_bytes(tmp[0u64..written])
+                i += 1u64
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+priv fn cp1252_encode_char(u: u32) -> u8 {
+    if u < 0x80u32 {
+        return u.to_u8()
+    }
+    if u >= 0xA0u32 && u <= 0xFFu32 {
+        return u.to_u8()
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if CP1252_80_9F[i] == u {
+            return (0x80u64 + i).to_u8()
+        }
+        i += 1u64
+    }
+    63u8 // '?'
+}
+
+/// Encode a UTF-8 string into `cp`-encoded bytes (unmappable chars become `'?'`).
+pub fn CodePage.encode_from_str(cp: CodePage, text: str) -> Vec<u8> {
+    let src: [u8] = text
+    let n: u64 = src.len()
+    match cp {
+        .Utf8 => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            let i: u64 = 0u64
+            while i < n {
+                out.push(src[i])
+                i += 1u64
+            }
+            out
+        }
+        .UsAscii => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            let pos: u64 = 0u64
+            while pos < n {
+                let pair: (u32, u64) = decode_utf8_char_lossy(src, pos)
+                if pair.0 < 0x80u32 {
+                    out.push(pair.0.to_u8())
+                } else {
+                    out.push(63u8)
+                }
+                pos = pair.1
+            }
+            out
+        }
+        .Windows1252 | .Iso88591 => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            let pos: u64 = 0u64
+            while pos < n {
+                let pair: (u32, u64) = decode_utf8_char_lossy(src, pos)
+                out.push(cp1252_encode_char(pair.0))
+                pos = pair.1
+            }
+            out
+        }
+        _ => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            let pos: u64 = 0u64
+            while pos < n {
+                let pair: (u32, u64) = decode_utf8_char_lossy(src, pos)
+                if pair.0 <= 0xFFu32 {
+                    out.push(pair.0.to_u8())
+                } else {
+                    out.push(63u8)
+                }
+                pos = pair.1
+            }
+            out
+        }
+    }
+}

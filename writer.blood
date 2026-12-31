@@ -1,0 +1,394 @@
+/// Canonical Windows Installer (`.msi` / `.msm` / `.msp`) writer (`MsiWriter`).
+///
+/// Builds 100% spec-compliant MSI databases inside MS-CFB v3 containers:
+/// - Root Storage CLSID matching `PackageType` (`Installer` / `Patch` / `Transform`).
+/// - `\x05SummaryInformation` OLE Property Set stream.
+/// - `_StringPool` + `_StringData` (16-bit or 24-bit long string refs, UTF-8 / Windows-1252 /
+///   US-ASCII / ISO-8859-1, `> 64 KiB` extended string entries).
+/// - `_Tables` + `_Columns` catalog streams and transposed columnar data streams with canonical
+///   row sorting compatible with Windows `msiexec` and Rust `msi 0.11.1`.
+/// - Arbitrary embedded binary streams encoded with MSI 6-bit stream names.
+namespace msi_installer
+
+priv struct WriterTable {
+    priv name: str
+    priv columns: Vec<Column>
+    priv rows: Vec<Vec<MsiValue>>
+}
+
+priv struct WriterBinaryStream {
+    priv name: str
+    priv data: Vec<u8>
+}
+
+/// Pure Blood canonical Windows Installer package builder.
+pub struct MsiWriter {
+    pub package_type: PackageType
+    pub summary: SummaryInfo
+    pub codepage: CodePage
+    pub long_string_refs: bool
+    priv tables: Vec<WriterTable>
+    priv streams: Vec<WriterBinaryStream>
+}
+
+/// Create a new empty `MsiWriter` for `package_type` (defaults to UTF-8 codepage and
+/// default `SummaryInfo.title` matching `msi::Package::create`).
+pub fn MsiWriter.new(package_type: PackageType) -> MsiWriter {
+    let summary: SummaryInfo = SummaryInfo.new()
+    summary.title = .Some(package_type.default_title())
+    MsiWriter {
+        package_type,
+        summary,
+        codepage: .Utf8,
+        long_string_refs: false,
+        tables: Vec.new<WriterTable>(),
+        streams: Vec.new<WriterBinaryStream>(),
+    }
+}
+
+/// Set the database string pool codepage (also updates `summary.codepage`).
+pub fn MsiWriter.set_codepage(mut w: MsiWriter, cp: CodePage) {
+    w.codepage = cp
+    w.summary.codepage = cp
+}
+
+/// Enable or disable 24-bit (`3`-byte) long string references in `_StringPool` and table rows.
+pub fn MsiWriter.set_long_string_refs(mut w: MsiWriter, enabled: bool) {
+    w.long_string_refs = enabled
+}
+
+/// Define a new database table with `columns` (`1..=32` columns, unique valid names, >= 1 PK).
+pub fn MsiWriter.create_table(
+    mut w: MsiWriter,
+    name: str,
+    move columns: Vec<Column>,
+) -> () fails { MsiError } {
+    if !is_valid_msi_identifier(name) || !is_valid_stream_name(name, true) {
+        fail .InvalidTableName
+    }
+    if name == TABLES_TABLE_NAME || name == COLUMNS_TABLE_NAME {
+        fail .DuplicateTable
+    }
+    let cc: u64 = columns.len()
+    if cc == 0u64 || cc > MAX_TABLE_COLUMNS {
+        fail .IncompleteColumns
+    }
+    let has_pk: bool = false
+    let ci: u64 = 0u64
+    while ci < cc {
+        let cname: view str = columns[ci].name
+        if !is_valid_msi_identifier(cname) {
+            fail .InvalidColumnName
+        }
+        if columns[ci].is_primary_key {
+            has_pk = true
+        }
+        let cj: u64 = 0u64
+        while cj < ci {
+            if columns[cj].name == cname {
+                fail .DuplicateColumn
+            }
+            cj += 1u64
+        }
+        ci += 1u64
+    }
+    if !has_pk {
+        fail .IncompleteColumns
+    }
+    let ti: u64 = 0u64
+    while ti < w.tables.len() {
+        if w.tables[ti].name == name {
+            fail .DuplicateTable
+        }
+        ti += 1u64
+    }
+    w.tables.push(WriterTable {
+        name: name.clone(),
+        columns: move columns,
+        rows: Vec.new<Vec<MsiValue>>(),
+    })
+    ()
+}
+
+/// Insert a typed row into an existing table, validating column count, types, nullability,
+/// and integer range.
+pub fn MsiWriter.insert_row(
+    mut w: MsiWriter,
+    table_name: str,
+    move values: Vec<MsiValue>,
+) -> () fails { MsiError } {
+    let tidx: Option<u64> = .None
+    let ti: u64 = 0u64
+    while ti < w.tables.len() {
+        if w.tables[ti].name == table_name {
+            tidx = .Some(ti)
+            break
+        }
+        ti += 1u64
+    }
+    let .Some(idx) = tidx else {
+        fail .TableNotFound
+    }
+    let cc: u64 = w.tables[idx].columns.len()
+    if values.len() != cc {
+        fail .InvalidValueType { col_index: values.len() }
+    }
+    let ci: u64 = 0u64
+    while ci < cc {
+        if !w.tables[idx].columns[ci].is_valid_value(values[ci]) {
+            match values[ci] {
+                .Int { value } => fail .InvalidIntRange { value },
+                _ => fail .InvalidValueType { col_index: ci },
+            }
+        }
+        ci += 1u64
+    }
+    // Check primary key uniqueness against existing rows in this table.
+    let rc: u64 = w.tables[idx].rows.len()
+    if rc >= MAX_TABLE_ROWS {
+        fail .TooManyRows { rows: rc + 1u64 }
+    }
+    let ri: u64 = 0u64
+    while ri < rc {
+        let same_pk: bool = true
+        let pk_ci: u64 = 0u64
+        while pk_ci < cc {
+            if w.tables[idx].columns[pk_ci].is_primary_key {
+                if w.tables[idx].rows[ri][pk_ci] != values[pk_ci] {
+                    same_pk = false
+                    break
+                }
+            }
+            pk_ci += 1u64
+        }
+        if same_pk {
+            fail .DuplicatePrimaryKey
+        }
+        ri += 1u64
+    }
+    w.tables[idx].rows.push(move values)
+    ()
+}
+
+/// Add or replace an embedded binary stream with decoded name `name`.
+pub fn MsiWriter.add_stream(
+    mut w: MsiWriter,
+    name: str,
+    payload: [u8],
+) -> () fails { MsiError } {
+    if !is_valid_stream_name(name, false) {
+        fail .InvalidStreamName
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(payload.len())
+    let i: u64 = 0u64
+    while i < payload.len() {
+        copy.push(payload[i])
+        i += 1u64
+    }
+    let si: u64 = 0u64
+    while si < w.streams.len() {
+        if w.streams[si].name == name {
+            w.streams[si].data = move copy
+            return ()
+        }
+        si += 1u64
+    }
+    w.streams.push(WriterBinaryStream { name: name.clone(), data: move copy })
+    ()
+}
+
+priv fn compare_row_vrefs(
+    a: Vec<MsiValueRef>,
+    b: Vec<MsiValueRef>,
+    cols: [ColumnType],
+) -> i32 {
+    let cc: u64 = cols.len()
+    let i: u64 = 0u64
+    while i < cc {
+        if cols[i] == .Binary {
+            i += 1u64
+            continue
+        }
+        let cmp: i32 = compare_value_ref(a[i], b[i])
+        if cmp != 0i32 {
+            return cmp
+        }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn encode_table_stream(
+    cols: [ColumnType],
+    rows_vref: Vec<Vec<MsiValueRef>>,
+    long_string_refs: bool,
+) -> Vec<u8> fails { MsiError } {
+    let rc: u64 = rows_vref.len()
+    let cc: u64 = cols.len()
+    // Sort rows by index permutation into canonical MSI order (matching `rust-msi` / `msiexec`).
+    let order: Vec<u64> = Vec.with_capacity<u64>(rc)
+    let oi: u64 = 0u64
+    while oi < rc {
+        order.push(oi)
+        oi += 1u64
+    }
+    let si: u64 = 1u64
+    while si < rc {
+        let key: u64 = order[si]
+        let j: u64 = si
+        while j > 0u64 {
+            let prev: u64 = order[j - 1u64]
+            if compare_row_vrefs(rows_vref[prev], rows_vref[key], cols) <= 0i32 {
+                break
+            }
+            order[j] = prev
+            j -= 1u64
+        }
+        order[j] = key
+        si += 1u64
+    }
+
+    // Write transposed columnar layout: all `rc` values of column 0, then column 1, etc.
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ci: u64 = 0u64
+    while ci < cc {
+        let ct: ColumnType = cols[ci]
+        let ri: u64 = 0u64
+        while ri < rc {
+            let ridx: u64 = order[ri]
+            write_value_ref(mut out, ct, rows_vref[ridx][ci], long_string_refs)?
+            ri += 1u64
+        }
+        ci += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build the complete, spec-compliant `.msi` / `.msm` / `.msp` binary image.
+pub fn MsiWriter.build(w: MsiWriter) -> Vec<u8> fails { MsiError } {
+    let pool: StringPool = StringPool.new_with_long_refs(w.codepage, w.long_string_refs)
+    let cfb: CfbBuilder = CfbBuilder.new(w.package_type.clsid())
+
+    // 1. Intern `_Tables` rows and `_Columns` rows, plus all user table rows first so
+    //    `pool.long_string_refs` settles before encoding any table streams!
+    let tables_vref: Vec<Vec<MsiValueRef>> = Vec.with_capacity<Vec<MsiValueRef>>(w.tables.len())
+    let columns_vref: Vec<Vec<MsiValueRef>> = Vec.new<Vec<MsiValueRef>>()
+    let user_rows_vref: Vec<Vec<Vec<MsiValueRef>>> = Vec.with_capacity<Vec<Vec<MsiValueRef>>>(w.tables.len())
+
+    let ti: u64 = 0u64
+    let nt: u64 = w.tables.len()
+    while ti < nt {
+        let tname_ref_tbl: u32 = pool.incref(w.tables[ti].name)?
+        let trow: Vec<MsiValueRef> = [.StrRef { id: tname_ref_tbl }]
+        tables_vref.push(move trow)
+
+        let cc: u64 = w.tables[ti].columns.len()
+        let ci: u64 = 0u64
+        while ci < cc {
+            let tname_ref_col: u32 = pool.incref(w.tables[ti].name)?
+            let cname_ref: u32 = pool.incref(w.tables[ti].columns[ci].name)?
+            let bits: i32 = w.tables[ti].columns[ci].bitfield()
+            let crow: Vec<MsiValueRef> = [
+                .StrRef { id: tname_ref_col },
+                .Int { value: (ci + 1u64).to_i32() },
+                .StrRef { id: cname_ref },
+                .Int { value: bits },
+            ]
+            columns_vref.push(move crow)
+            ci += 1u64
+        }
+
+        let rc: u64 = w.tables[ti].rows.len()
+        let trows_v: Vec<Vec<MsiValueRef>> = Vec.with_capacity<Vec<MsiValueRef>>(rc)
+        let ri: u64 = 0u64
+        while ri < rc {
+            let rvals: Vec<MsiValueRef> = Vec.with_capacity<MsiValueRef>(cc)
+            let c2: u64 = 0u64
+            while c2 < cc {
+                let vr: MsiValueRef = match w.tables[ti].rows[ri][c2] {
+                    .Null => .Null,
+                    .Int { value } => .Int { value },
+                    .Str { value } => .StrRef { id: pool.incref(value)? },
+                    .Binary => .Binary,
+                }
+                rvals.push(vr)
+                c2 += 1u64
+            }
+            trows_v.push(move rvals)
+            ri += 1u64
+        }
+        user_rows_vref.push(move trows_v)
+        ti += 1u64
+    }
+
+    let long_refs: bool = pool.long_string_refs
+    let name_u16: [u8; 64] = [0u8; 64]
+
+    // 2. Encode `\x05SummaryInformation`.
+    let sum_nlen: u64 = ascii_to_utf16le_into(SUMMARY_INFO_STREAM_NAME, mut name_u16)?
+    cfb.put_stream_utf16le(name_u16[0u64..sum_nlen], w.summary.to_bytes())?
+
+    // 3. Encode `_StringPool` and `_StringData`.
+    let pool_streams: (Vec<u8>, Vec<u8>) = pool.encode_streams()
+    let sp_nlen: u64 = encode_stream_name_utf16le_into(STRING_POOL_TABLE_NAME, true, mut name_u16)?
+    cfb.put_stream_utf16le(name_u16[0u64..sp_nlen], move pool_streams.0)?
+    let sd_nlen: u64 = encode_stream_name_utf16le_into(STRING_DATA_TABLE_NAME, true, mut name_u16)?
+    cfb.put_stream_utf16le(name_u16[0u64..sd_nlen], move pool_streams.1)?
+
+    // 4. Encode `_Tables` and `_Columns` (if any tables exist).
+    if !tables_vref.is_empty() {
+        let t_cols: [ColumnType; 1] = [.Str { max_len: 64u16 }]
+        let t_bytes: Vec<u8> = encode_table_stream(t_cols, tables_vref, long_refs)?
+        let tnlen: u64 = encode_stream_name_utf16le_into(TABLES_TABLE_NAME, true, mut name_u16)?
+        cfb.put_stream_utf16le(name_u16[0u64..tnlen], move t_bytes)?
+
+        let c_cols: [ColumnType; 4] = [
+            .Str { max_len: 64u16 },
+            .Int16,
+            .Str { max_len: 64u16 },
+            .Int16,
+        ]
+        let c_bytes: Vec<u8> = encode_table_stream(c_cols, columns_vref, long_refs)?
+        let cnlen: u64 = encode_stream_name_utf16le_into(COLUMNS_TABLE_NAME, true, mut name_u16)?
+        cfb.put_stream_utf16le(name_u16[0u64..cnlen], move c_bytes)?
+    }
+
+    // 5. Encode every non-empty user table stream.
+    let uti: u64 = 0u64
+    while uti < nt {
+        if !user_rows_vref[uti].is_empty() {
+            let cc: u64 = w.tables[uti].columns.len()
+            let cts: [ColumnType; 32] = [.Int16; 32]
+            let ci: u64 = 0u64
+            while ci < cc {
+                cts[ci] = w.tables[uti].columns[ci].col_type
+                ci += 1u64
+            }
+            let u_bytes: Vec<u8> = encode_table_stream(
+                cts[0u64..cc],
+                user_rows_vref[uti],
+                long_refs,
+            )?
+            let unlen: u64 = encode_stream_name_utf16le_into(w.tables[uti].name, true, mut name_u16)?
+            cfb.put_stream_utf16le(name_u16[0u64..unlen], move u_bytes)?
+        }
+        uti += 1u64
+    }
+
+    // 6. Encode all embedded binary streams (`is_table = false`).
+    let bi: u64 = 0u64
+    let nb: u64 = w.streams.len()
+    while bi < nb {
+        let bnlen: u64 = encode_stream_name_utf16le_into(w.streams[bi].name, false, mut name_u16)?
+        let copy: Vec<u8> = Vec.with_capacity<u8>(w.streams[bi].data.len())
+        let j: u64 = 0u64
+        while j < w.streams[bi].data.len() {
+            copy.push(w.streams[bi].data[j])
+            j += 1u64
+        }
+        cfb.put_stream_utf16le(name_u16[0u64..bnlen], move copy)?
+        bi += 1u64
+    }
+
+    cfb.build()?
+}

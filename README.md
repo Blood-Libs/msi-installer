@@ -1,0 +1,140 @@
+# `msi_installer` (`Blood-Libs/msi-installer`)
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/msi-installer@v0.1.0 --name msi_installer` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure Blood (`v0.0.26`) zero-allocation codec for **Microsoft Windows Installer** packages
+(`.msi`, `.msm`, `.msp`, `.mst`): embedded zero-dependency MS-CFB / OLE2 v3 & v4 container,
+6-bit compressed stream name codec (`0x3800..0x4840`), `_StringPool` + `_StringData` (16-bit &
+24-bit long string refs, `> 64 KiB` extended strings, UTF-8 / Windows-1252 / US-ASCII /
+ISO-8859-1), `_Tables` + `_Columns` typed relational schema, transposed columnar row cursor
+(`MsiTableCursor`), OLE `\x05SummaryInformation` property set codec, embedded binary stream
+reader, and canonical `MsiWriter` producing packages readable by Windows `msiexec` and Rust
+`msi 0.11.1`.
+
+- **Pure & Freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies.
+- **Portable:** runs identically on Native LLVM, the Blood BIR VM, and freestanding
+  `wasm32-unknown-unknown` (**0 host imports**, unlike upstream Rust `msi 0.11.1` which inherits
+  `wasm-bindgen` imports via `cfb -> web-time`).
+- **Zero-Allocation Read Path:** `MsiPackageView.open`, `SummaryInfoView`, `StringPoolView`
+  (`build_index_into` + O(1) `decode_indexed_into`), `list_tables_sorted_into`,
+  `open_table_cursor_into`, `MsiTableCursor.read_cell`, `list_binary_streams_sorted_into`,
+  stream name encoding/decoding, and codepage decoders are proven heap-free via
+  `@budget(max_heap_allocs: 0)`.
+
+## Quick Start
+
+Add `msi_installer` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_app"
+    src: "."
+    deps: [
+        Dep { name: "msi_installer", caps: [] }
+    ]
+    caps: []
+}
+```
+
+### Reading an MSI package with zero heap allocations (`MsiPackageView`)
+
+```blood
+namespace my_app
+
+pub fn count_property_rows(msi_bytes: [u8]) -> u64 fails { msi_installer.MsiError } {
+    let view: msi_installer.MsiPackageView = msi_installer.MsiPackageView.open(msi_bytes)?
+    let offsets: [u32; 2048] = [0u32; 2048]
+    let lens: [u32; 2048] = [0u32; 2048]
+    let _ = view.string_pool.build_index_into(view.cfb, mut offsets, mut lens)?
+
+    let specs: [msi_installer.ColumnSpec; 32] = [msi_installer.ColumnSpec.empty(); 32]
+    let cur: msi_installer.MsiTableCursor = view.open_table_cursor_into(
+        "Property",
+        offsets,
+        lens,
+        mut specs,
+    )?
+    cur.num_rows
+}
+```
+
+### Creating and reading an MSI package (`MsiWriter` + `MsiPackage`)
+
+```blood
+namespace my_app
+
+pub fn build_and_read_msi() -> str fails { msi_installer.MsiError } {
+    let w: msi_installer.MsiWriter = msi_installer.MsiWriter.new(.Installer)
+    w.summary.subject = .Some("Demo App 1.0")
+    w.summary.author = .Some("Blood-Libs")
+    w.summary.creating_application = .Some("Blood-Libs MSI Builder 1.0")
+    w.summary.set_arch_and_languages("x64", [1033u16])?
+
+    w.create_table("Property", [
+        msi_installer.Column.with_flags("Property", .Str { max_len: 72u16 }, msi_installer.ColumnFlags.pk()),
+        msi_installer.Column.with_flags("Value", .Str { max_len: 0u16 }, msi_installer.ColumnFlags.localizable()),
+    ])?
+    w.insert_row("Property", [
+        .Str { value: "ProductName" },
+        .Str { value: "Demo App 1.0" },
+    ])?
+    w.add_stream("Icon.App.ico", [0u8, 0u8, 1u8, 0u8])?
+
+    let bytes: Vec<u8> = w.build()?
+    let pkg: msi_installer.MsiPackage = msi_installer.MsiPackage.open(bytes.view_of())?
+    pkg.summary_info.subject ?? ""
+}
+```
+
+## Architecture
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | `@derive(Copy, Eq, Show)` `MsiError`, anti-DoS `MsiLimits`, checked arithmetic, LE helpers, pure-Blood `CodePage` codecs (UTF-8, Windows-1252, US-ASCII, ISO-8859-1) |
+| `cfb_mini.blood` | Embedded zero-dep MS-CFB / OLE2 v3 & v4 reader (`CfbView`, cycle-safe FAT/DIFAT/MiniFAT, O(1) `CfbStreamMap`, Red-Black BST lookup) + canonical v3 `CfbBuilder` |
+| `streamname.blood` | Zero-alloc & owned MSI 6-bit stream name codec (`0x3800..0x4840`), UTF-16LE fast path, special `\x05*` stream detection, identifier validation |
+| `stringpool.blood` | `_StringPool` + `_StringData` reader & writer (16-bit & 24-bit long refs, `> 64 KiB` extended lengths, `StringPoolView` O(1) stack indexing, `SecureMap` interning) |
+| `summary.blood` | OLE Property Set (`\x05SummaryInformation`) zero-alloc `SummaryInfoView`, owned `SummaryInfo`, template (`arch;languages`) helpers, canonical serializer |
+| `table.blood` | `_Tables` / `_Columns` schema bitfields (`Int16`, `Int32`, `Str`, `Binary` + `ColumnFlags`), biased XOR integer codec, zero-alloc transposed `MsiTableCursor` |
+| `reader.blood` | `PackageType` CLSIDs (`Installer`, `Patch`, `Transform`), zero-alloc `MsiPackageView`, and high-level owned `MsiPackage` |
+| `writer.blood` | Canonical `MsiWriter` producing spec-compliant `.msi`/`.msm`/`.msp` packages with sorted transposed columnar tables & embedded binary streams |
+| `msi_tests.blood` | 32 unit & integration tests covering upstream vectors, 6-bit names, codepages, 24-bit & `> 64 KiB` strings, transposed layout, SummaryInfo, CFB v3/v4, and error cases |
+| `property_tests.blood` | 9 tests: `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property round-trips, and zero-trap wire fuzzing |
+
+## Feature Parity vs Upstream (`mdsteele/rust-msi` `0.11.1`)
+
+| Feature | `msi` 0.11.1 (Rust) | `msi_installer` 0.1.0 (Blood) | Notes |
+|---|---|---|---|
+| Embedded MS-CFB v3 (512B) & v4 (4096B) read | Via `cfb 0.16` | Built-in (`cfb_mini.blood`) | Zero external deps; cycle-safe FAT/DIFAT/MiniFAT |
+| Package types (`Installer`, `Patch`, `Transform` CLSIDs) | Yes | Yes | Exact Windows mixed-endian GUIDs |
+| 6-bit MSI stream name codec (`0x3800..0x4840`) | Yes | Yes (0 heap allocs) | Direct UTF-16LE <-> UTF-8 zero-alloc path |
+| `_StringPool` & `_StringData` (16-bit & 24-bit long refs) | Yes | Yes | Plus `> 65535`B extended strings & `0xFFFF` refcount split |
+| CodePages (`UTF-8`, `Windows-1252`, `US-ASCII`, `ISO-8859-1`) | Via `encoding_rs` | Built-in (0 deps) | Exact WHATWG Windows-1252 `0x80..0x9F` mapping |
+| `_Tables` & `_Columns` typed schema & flags | Yes | Yes | `Int16`, `Int32`, `Str(n)`, `Binary`, nullable/localizable/PK |
+| Transposed columnar table read (XOR bias + `NULL`) | Allocates `Vec<Vec<ValueRef>>` | Zero-alloc `MsiTableCursor` + owned `MsiPackage` | O(1) cell access without transposing into heap |
+| `\x05SummaryInformation` OLE Property Set | Yes | Yes (0-alloc view + owned) | All standard PIDs + `arch`/`languages` + `FILETIME` |
+| Embedded binary streams (`streams`, `read_stream`) | Yes | Yes | Skips `\x05*` and table streams; mini & regular CFB streams |
+| Canonical MSI package writer (`MsiWriter`) | `Package::create` | `MsiWriter` | Sorted transposed rows, balanced RB-tree CFB v3 |
+| Freestanding `wasm32-unknown-unknown` (0 host imports) | No (`cfb` -> `web-time` -> `wasm-bindgen`) | **Yes (0 host imports)** | `caps: []`, `0 unsafe`, pure Blood |
+| SQL query engine (`Select::with`, `Inner`/`Left` joins, `Update`/`Delete`) | Yes | Phase 2 | Direct cursor/row access implemented; SQL AST planned for Phase 2 |
+| `_Validation` table range/category/FK enforcement | Yes | Phase 2 | Schema & data read/write complete; `_Validation` rules planned for Phase 2 |
+| East Asian multibyte codepages (Shift-JIS / GBK / Big5 / EUC-KR) | Via `encoding_rs` | Phase 2 | UTF-8, Windows-1252, ISO-8859-1, and US-ASCII supported natively |
+
+## Known Limitations (Phase 2)
+
+- SQL-style expression filtering, `INNER JOIN` / `LEFT JOIN`, and in-place `UPDATE` / `DELETE`
+  queries over an open package are planned for Phase 2 (`MsiWriter` builds packages from scratch
+  with full primary-key, type, nullability, and integer-range validation).
+- `_Validation` table metadata (value ranges, foreign-key references, category regexes) is read as
+  a standard database table rather than automatically enforcing cross-table foreign keys.
+- Legacy CJK multibyte codepages (`932`/`936`/`949`/`950`) are not yet decoded; modern UTF-8
+  (`65001`), Windows-1252 (`1252`), ISO-8859-1 (`28591`), and US-ASCII (`20127`) are fully
+  supported.
+
+## Credits & License
+
+Independent pure Blood implementation inspired by [`mdsteele/rust-msi`](https://github.com/mdsteele/rust-msi)
+(`MIT`, Copyright (c) 2017 Matthew D. Steele) and the Microsoft Windows Installer / MS-CFB / OLE
+Property Set specifications. See [NOTICE.md](NOTICE.md) and [LICENSE](LICENSE) (MIT).

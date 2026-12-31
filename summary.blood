@@ -1,0 +1,655 @@
+/// OLE Property Set & MSI `\x05SummaryInformation` stream codec.
+///
+/// Implements both:
+/// - Zero-allocation `SummaryInfoView` over an in-memory CFB stream map.
+/// - Owned `SummaryInfo` with getters, setters, template (`arch;languages`) parser/formatter,
+///   UUID formatter, and canonical OLE Property Set serializer.
+namespace msi_installer
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// SummaryInformation FMTID (`F29F85E0-4FF9-1068-AB91-08002B27B3D9` in Windows mixed-endian).
+pub const SUMMARY_FMTID: [u8; 16] = [
+    0xE0u8, 0x85u8, 0x9Fu8, 0xF2u8, 0xF9u8, 0x4Fu8, 0x68u8, 0x10u8,
+    0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8,
+]
+
+pub const PID_CODEPAGE: u32 = 1u32
+pub const PID_TITLE: u32 = 2u32
+pub const PID_SUBJECT: u32 = 3u32
+pub const PID_AUTHOR: u32 = 4u32
+pub const PID_KEYWORDS: u32 = 5u32
+pub const PID_COMMENTS: u32 = 6u32
+pub const PID_TEMPLATE: u32 = 7u32
+pub const PID_LAST_SAVED_BY: u32 = 8u32
+pub const PID_UUID: u32 = 9u32
+pub const PID_LAST_PRINTED: u32 = 11u32
+pub const PID_CREATION_TIME: u32 = 12u32
+pub const PID_LAST_SAVE_TIME: u32 = 13u32
+pub const PID_PAGE_COUNT: u32 = 14u32
+pub const PID_WORD_COUNT: u32 = 15u32
+pub const PID_CHARACTER_COUNT: u32 = 16u32
+pub const PID_CREATING_APP: u32 = 18u32
+pub const PID_DOC_SECURITY: u32 = 19u32
+
+pub const VT_EMPTY: u32 = 0u32
+pub const VT_NULL: u32 = 1u32
+pub const VT_I2: u32 = 2u32
+pub const VT_I4: u32 = 3u32
+pub const VT_I1: u32 = 16u32
+pub const VT_LPSTR: u32 = 30u32
+pub const VT_FILETIME: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation SummaryInfoView
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed view over a `\x05SummaryInformation` OLE Property Set stream.
+@derive(Copy)
+pub struct SummaryInfoView {
+    pub stream_map: CfbStreamMap
+    pub format_version: u16
+    pub os_version: u16
+    pub os_kind: u16
+    pub section_offset: u64
+    pub num_properties: u32
+    pub codepage: CodePage
+}
+
+/// Open and validate `\x05SummaryInformation` directly from `cfb` (`0` heap allocations).
+pub fn SummaryInfoView.open(cfb: CfbView) -> SummaryInfoView fails { MsiError } {
+    let name_buf: [u8; 64] = [0u8; 64]
+    let nlen: u64 = ascii_to_utf16le_into(SUMMARY_INFO_STREAM_NAME, mut name_buf)?
+    let .Some(entry) = cfb.find_root_child_utf16le(name_buf[0u64..nlen])? else {
+        fail .MissingSummaryInfo
+    }
+    let smap: CfbStreamMap = CfbStreamMap.from_entry(cfb, entry)?
+    SummaryInfoView.parse_map(cfb, smap)?
+}
+
+/// Parse a `SummaryInfoView` from an already-resolved `CfbStreamMap` (`0` heap allocations).
+pub fn SummaryInfoView.parse_map(cfb: CfbView, smap: CfbStreamMap) -> SummaryInfoView fails { MsiError } {
+    if smap.stream_len < 48u64 {
+        fail .InvalidPropertySet
+    }
+    let bom: u16 = smap.read_u16_le_at(cfb, 0u64)?
+    if bom != 0xFFFEu16 {
+        fail .InvalidPropertySet
+    }
+    let format_version: u16 = smap.read_u16_le_at(cfb, 2u64)?
+    if format_version > 1u16 {
+        fail .InvalidPropertySet
+    }
+    let os_version: u16 = smap.read_u16_le_at(cfb, 4u64)?
+    let os_kind: u16 = smap.read_u16_le_at(cfb, 6u64)?
+    if os_kind > 2u16 {
+        fail .InvalidPropertySet
+    }
+    let num_sections: u32 = smap.read_u32_le_at(cfb, 24u64)?
+    if num_sections < 1u32 {
+        fail .InvalidPropertySet
+    }
+    let fmtid: [u8; 16] = [0u8; 16]
+    smap.read_exact_at(cfb, 28u64, mut fmtid)?
+    let fi: u64 = 0u64
+    while fi < 16u64 {
+        if fmtid[fi] != SUMMARY_FMTID[fi] {
+            fail .InvalidSummaryFormatId
+        }
+        fi += 1u64
+    }
+    let section_offset: u64 = smap.read_u32_le_at(cfb, 44u64)?.to_u64()
+    if checked_add_u64(section_offset, 8u64)? > smap.stream_len {
+        fail .InvalidPropertySet
+    }
+    let num_properties: u32 = smap.read_u32_le_at(cfb, section_offset + 4u64)?
+    let table_end: u64 = checked_add_u64(section_offset + 8u64, checked_mul_u64(num_properties.to_u64(), 8u64)?)?
+    if table_end > smap.stream_len {
+        fail .InvalidPropertySet
+    }
+
+    // Resolve optional PID_CODEPAGE (VT_I2 cast to u16, e.g. -535i16 -> 65001u16 = UTF-8).
+    let codepage: CodePage = .Utf8
+    let pi: u64 = 0u64
+    while pi < num_properties.to_u64() {
+        let pid: u32 = smap.read_u32_le_at(cfb, section_offset + 8u64 + pi * 8u64)?
+        if pid == PID_CODEPAGE {
+            let rel: u64 = smap.read_u32_le_at(cfb, section_offset + 12u64 + pi * 8u64)?.to_u64()
+            let voff: u64 = checked_add_u64(section_offset, rel)?
+            let vtype: u32 = smap.read_u32_le_at(cfb, voff)?
+            if vtype != VT_I2 {
+                fail .InvalidPropertySet
+            }
+            let cp_u16: u16 = smap.read_u16_le_at(cfb, voff + 4u64)?
+            codepage = CodePage.from_id(cp_u16.to_u32())?
+            break
+        }
+        pi += 1u64
+    }
+
+    SummaryInfoView {
+        stream_map: smap,
+        format_version,
+        os_version,
+        os_kind,
+        section_offset,
+        num_properties,
+        codepage,
+    }
+}
+
+priv fn SummaryInfoView.find_prop_offset(sv: SummaryInfoView, cfb: CfbView, target_pid: u32) -> Option<u64> fails { MsiError } {
+    let i: u64 = 0u64
+    let n: u64 = sv.num_properties.to_u64()
+    while i < n {
+        let pid: u32 = sv.stream_map.read_u32_le_at(cfb, sv.section_offset + 8u64 + i * 8u64)?
+        if pid == target_pid {
+            let rel: u64 = sv.stream_map.read_u32_le_at(cfb, sv.section_offset + 12u64 + i * 8u64)?.to_u64()
+            return .Some(checked_add_u64(sv.section_offset, rel)?)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Zero-allocation lookup of a `VT_LPSTR` property into `out_utf8`.
+/// Returns `.Some(utf8_len)` if present as `LPSTR`, or `.None` if absent.
+pub fn SummaryInfoView.read_lpstr_into(
+    sv: SummaryInfoView,
+    cfb: CfbView,
+    pid: u32,
+    mut out_utf8: [u8],
+) -> Option<u64> fails { MsiError } {
+    let .Some(voff) = sv.find_prop_offset(cfb, pid)? else {
+        return .None
+    }
+    let vtype: u32 = sv.stream_map.read_u32_le_at(cfb, voff)?
+    if vtype != VT_LPSTR {
+        return .None
+    }
+    let raw_len: u32 = sv.stream_map.read_u32_le_at(cfb, voff + 4u64)?
+    if raw_len == 0u32 {
+        return .Some(0u64)
+    }
+    let str_bytes: u64 = (raw_len - 1u32).to_u64()
+    let data_off: u64 = checked_add_u64(voff, 8u64)?
+    let nul_off: u64 = checked_add_u64(data_off, str_bytes)?
+    if nul_off >= sv.stream_map.stream_len {
+        fail .InvalidPropertySet
+    }
+    // Check NUL terminator.
+    let nul_arr: [u8; 1] = [0u8; 1]
+    sv.stream_map.read_exact_at(cfb, nul_off, mut nul_arr)?
+    if nul_arr[0u64] != 0u8 {
+        fail .InvalidPropertySet
+    }
+    if str_bytes == 0u64 {
+        return .Some(0u64)
+    }
+    if sv.stream_map.contiguous_slice(cfb, data_off, str_bytes)? is .Some(raw) {
+        let w: u64 = sv.codepage.decode_into(raw, mut out_utf8)?
+        return .Some(w)
+    }
+    if str_bytes > 1024u64 {
+        fail .BufferTooSmall { needed: str_bytes, capacity: 1024u64 }
+    }
+    let tmp: [u8; 1024] = [0u8; 1024]
+    sv.stream_map.read_exact_at(cfb, data_off, mut tmp[0u64..str_bytes])?
+    let w: u64 = sv.codepage.decode_into(tmp[0u64..str_bytes], mut out_utf8)?
+    .Some(w)
+}
+
+/// Zero-allocation lookup of the architecture prefix before `';'` in `PID_TEMPLATE`.
+pub fn SummaryInfoView.read_arch_into(
+    sv: SummaryInfoView,
+    cfb: CfbView,
+    mut out_utf8: [u8],
+) -> Option<u64> fails { MsiError } {
+    let .Some(tlen) = sv.read_lpstr_into(cfb, PID_TEMPLATE, mut out_utf8)? else {
+        return .None
+    }
+    let semi: u64 = tlen
+    let i: u64 = 0u64
+    while i < tlen {
+        if out_utf8[i] == 59u8 { // ';'
+            semi = i
+            break
+        }
+        i += 1u64
+    }
+    if semi == 0u64 {
+        .None
+    } else {
+        .Some(semi)
+    }
+}
+
+/// Zero-allocation lookup of a `VT_I4` (`i32`) property.
+pub fn SummaryInfoView.read_i4(sv: SummaryInfoView, cfb: CfbView, pid: u32) -> Option<i32> fails { MsiError } {
+    let .Some(voff) = sv.find_prop_offset(cfb, pid)? else {
+        return .None
+    }
+    let vtype: u32 = sv.stream_map.read_u32_le_at(cfb, voff)?
+    if vtype != VT_I4 {
+        return .None
+    }
+    .Some(sv.stream_map.read_u32_le_at(cfb, voff + 4u64)?.to_i32())
+}
+
+/// Zero-allocation lookup of a `VT_FILETIME` (`u64` 100ns intervals since 1601-01-01 UTC).
+pub fn SummaryInfoView.read_filetime(sv: SummaryInfoView, cfb: CfbView, pid: u32) -> Option<u64> fails { MsiError } {
+    let .Some(voff) = sv.find_prop_offset(cfb, pid)? else {
+        return .None
+    }
+    let vtype: u32 = sv.stream_map.read_u32_le_at(cfb, voff)?
+    if vtype != VT_FILETIME {
+        return .None
+    }
+    let lo: u64 = sv.stream_map.read_u32_le_at(cfb, voff + 4u64)?.to_u64()
+    let hi: u64 = sv.stream_map.read_u32_le_at(cfb, voff + 8u64)?.to_u64()
+    .Some(lo | (hi << 32u64))
+}
+
+// ---------------------------------------------------------------------------
+// Owned SummaryInfo Model & Serializer
+// ---------------------------------------------------------------------------
+
+/// Owned high-level MSI `\x05SummaryInformation` metadata structure.
+@derive(Eq, Show)
+pub struct SummaryInfo {
+    pub codepage: CodePage
+    pub title: Option<str>
+    pub subject: Option<str>
+    pub author: Option<str>
+    pub keywords: Option<str>
+    pub comments: Option<str>
+    pub template: Option<str>
+    pub last_saved_by: Option<str>
+    pub uuid: Option<str>
+    pub last_printed: Option<u64>
+    pub creation_time: Option<u64>
+    pub last_saved_time: Option<u64>
+    pub page_count: Option<i32>
+    pub word_count: Option<i32>
+    pub character_count: Option<i32>
+    pub creating_application: Option<str>
+    pub doc_security: Option<i32>
+}
+
+/// Create a default `SummaryInfo` (UTF-8 codepage, all optional properties unset).
+pub fn SummaryInfo.new() -> SummaryInfo {
+    SummaryInfo {
+        codepage: .Utf8,
+        title: .None,
+        subject: .None,
+        author: .None,
+        keywords: .None,
+        comments: .None,
+        template: .None,
+        last_saved_by: .None,
+        uuid: .None,
+        last_printed: .None,
+        creation_time: .None,
+        last_saved_time: .None,
+        page_count: .None,
+        word_count: .None,
+        character_count: .None,
+        creating_application: .None,
+        doc_security: .None,
+    }
+}
+
+/// Extract the architecture string (prefix before `';'`) from `template`, if non-empty.
+pub fn SummaryInfo.arch(s: SummaryInfo) -> Option<str> {
+    if s.template is .Some(t) {
+        let tb: [u8] = t
+        let n: u64 = tb.len()
+        let semi: u64 = n
+        let i: u64 = 0u64
+        while i < n {
+            if tb[i] == 59u8 {
+                semi = i
+                break
+            }
+            i += 1u64
+        }
+        if semi == 0u64 {
+            .None
+        } else {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(semi)
+            b.push_bytes(tb[0u64..semi])
+            let res: str = b.to_str() catch { std.Malformed { .. } => return .None }
+            .Some(res)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Extract the list of Windows language IDs (comma-separated after `';'`) from `template`.
+pub fn SummaryInfo.languages(s: SummaryInfo) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new<u16>()
+    let .Some(t) = s.template else {
+        return out
+    }
+    let tb: [u8] = t
+    let n: u64 = tb.len()
+    let pos: u64 = 0u64
+    while pos < n && tb[pos] != 59u8 {
+        pos += 1u64
+    }
+    if pos >= n {
+        return out
+    }
+    pos += 1u64 // skip ';'
+    while pos < n {
+        let acc: u64 = 0u64
+        let digits: u64 = 0u64
+        while pos < n && tb[pos] != 44u8 {
+            let c: u8 = tb[pos]
+            if c >= 48u8 && c <= 57u8 {
+                acc = acc * 10u64 + (c - 48u8).to_u64()
+                digits += 1u64
+            } else {
+                digits = 0u64
+                while pos < n && tb[pos] != 44u8 {
+                    pos += 1u64
+                }
+                break
+            }
+            pos += 1u64
+        }
+        if digits > 0u64 && acc <= 65535u64 {
+            out.push(acc.to_u16())
+        }
+        if pos < n && tb[pos] == 44u8 {
+            pos += 1u64
+        }
+    }
+    out
+}
+
+/// Set `template` from architecture string and language IDs (`"<arch>;<l1>,<l2>"`).
+pub fn SummaryInfo.set_arch_and_languages(
+    mut s: SummaryInfo,
+    arch: str,
+    langs: [u16],
+) -> () fails { MsiError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(arch)
+    b.push_byte(59u8)
+    let i: u64 = 0u64
+    let n: u64 = langs.len()
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_u64(langs[i].to_u64())
+        i += 1u64
+    }
+    let t: str = b.to_str() catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    s.template = .Some(move t)
+    ()
+}
+
+/// Parse an owned `SummaryInfo` from raw `\x05SummaryInformation` stream bytes.
+pub fn SummaryInfo.parse_bytes(raw: [u8]) -> SummaryInfo fails { MsiError } {
+    if raw.len() < 48u64 {
+        fail .InvalidPropertySet
+    }
+    let bom: u16 = read_u16_le(raw, 0u64)?
+    if bom != 0xFFFEu16 {
+        fail .InvalidPropertySet
+    }
+    let fmt_ver: u16 = read_u16_le(raw, 2u64)?
+    if fmt_ver > 1u16 {
+        fail .InvalidPropertySet
+    }
+    let os_kind: u16 = read_u16_le(raw, 6u64)?
+    if os_kind > 2u16 {
+        fail .InvalidPropertySet
+    }
+    let num_sections: u32 = read_u32_le(raw, 24u64)?
+    if num_sections < 1u32 {
+        fail .InvalidPropertySet
+    }
+    let fi: u64 = 0u64
+    while fi < 16u64 {
+        if raw[28u64 + fi] != SUMMARY_FMTID[fi] {
+            fail .InvalidSummaryFormatId
+        }
+        fi += 1u64
+    }
+    let sec_off: u64 = read_u32_le(raw, 44u64)?.to_u64()
+    require_range(raw.len(), sec_off, 8u64)?
+    let num_props: u32 = read_u32_le(raw, sec_off + 4u64)?
+    let tbl_bytes: u64 = checked_mul_u64(num_props.to_u64(), 8u64)?
+    require_range(raw.len(), sec_off + 8u64, tbl_bytes)?
+
+    let info: SummaryInfo = SummaryInfo.new()
+    // First pass: find PID_CODEPAGE.
+    let i: u64 = 0u64
+    while i < num_props.to_u64() {
+        let pid: u32 = read_u32_le(raw, sec_off + 8u64 + i * 8u64)?
+        if pid == PID_CODEPAGE {
+            let rel: u64 = read_u32_le(raw, sec_off + 12u64 + i * 8u64)?.to_u64()
+            let voff: u64 = checked_add_u64(sec_off, rel)?
+            let vtype: u32 = read_u32_le(raw, voff)?
+            if vtype != VT_I2 {
+                fail .InvalidPropertySet
+            }
+            let cp_u16: u16 = read_u16_le(raw, voff + 4u64)?
+            info.codepage = CodePage.from_id(cp_u16.to_u32())?
+            break
+        }
+        i += 1u64
+    }
+
+    // Second pass: decode all known properties.
+    let j: u64 = 0u64
+    while j < num_props.to_u64() {
+        let pid: u32 = read_u32_le(raw, sec_off + 8u64 + j * 8u64)?
+        let rel: u64 = read_u32_le(raw, sec_off + 12u64 + j * 8u64)?.to_u64()
+        let voff: u64 = checked_add_u64(sec_off, rel)?
+        let vtype: u32 = read_u32_le(raw, voff)?
+        if vtype == VT_LPSTR {
+            let slen: u32 = read_u32_le(raw, voff + 4u64)?
+            let body_len: u64 = if slen == 0u32 { 0u64 } else { (slen - 1u32).to_u64() }
+            let doff: u64 = checked_add_u64(voff, 8u64)?
+            if slen > 0u32 {
+                require_range(raw.len(), doff, slen.to_u64())?
+                if raw[doff + body_len] != 0u8 {
+                    fail .InvalidPropertySet
+                }
+            }
+            let s: str = info.codepage.decode_to_str(raw[doff..(doff + body_len)])?
+            if pid == PID_TITLE {
+                info.title = .Some(move s)
+            } else if pid == PID_SUBJECT {
+                info.subject = .Some(move s)
+            } else if pid == PID_AUTHOR {
+                info.author = .Some(move s)
+            } else if pid == PID_KEYWORDS {
+                info.keywords = .Some(move s)
+            } else if pid == PID_COMMENTS {
+                info.comments = .Some(move s)
+            } else if pid == PID_TEMPLATE {
+                info.template = .Some(move s)
+            } else if pid == PID_LAST_SAVED_BY {
+                info.last_saved_by = .Some(move s)
+            } else if pid == PID_UUID {
+                info.uuid = .Some(move s)
+            } else if pid == PID_CREATING_APP {
+                info.creating_application = .Some(move s)
+            }
+        } else if vtype == VT_I4 {
+            let iv: i32 = read_i32_le(raw, voff + 4u64)?
+            if pid == PID_PAGE_COUNT {
+                info.page_count = .Some(iv)
+            } else if pid == PID_WORD_COUNT {
+                info.word_count = .Some(iv)
+            } else if pid == PID_CHARACTER_COUNT {
+                info.character_count = .Some(iv)
+            } else if pid == PID_DOC_SECURITY {
+                info.doc_security = .Some(iv)
+            }
+        } else if vtype == VT_FILETIME {
+            let ft: u64 = read_u64_le(raw, voff + 4u64)?
+            if pid == PID_LAST_PRINTED {
+                info.last_printed = .Some(ft)
+            } else if pid == PID_CREATION_TIME {
+                info.creation_time = .Some(ft)
+            } else if pid == PID_LAST_SAVE_TIME {
+                info.last_saved_time = .Some(ft)
+            }
+        } else if vtype == VT_I2 || vtype == VT_I1 || vtype == VT_EMPTY || vtype == VT_NULL {
+            // Valid OLE property value types (e.g. PID_CODEPAGE handled above).
+        } else {
+            fail .UnsupportedPropertyType { type_id: vtype }
+        }
+        j += 1u64
+    }
+    info
+}
+
+priv struct EncProp {
+    priv pid: u32
+    priv body: Vec<u8>
+}
+
+priv fn push_i2_prop(mut list: Vec<EncProp>, pid: u32, v: u16) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u32_le(VT_I2)
+    b.push_u16_le(v)
+    b.push_u16_le(0u16)
+    list.push(EncProp { pid, body: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn push_i4_prop(mut list: Vec<EncProp>, pid: u32, v: i32) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u32_le(VT_I4)
+    b.push_u32_le(v.to_u32())
+    list.push(EncProp { pid, body: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn push_ft_prop(mut list: Vec<EncProp>, pid: u32, ft: u64) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    b.push_u32_le(VT_FILETIME)
+    b.push_u64_le(ft)
+    list.push(EncProp { pid, body: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn push_lpstr_prop(mut list: Vec<EncProp>, pid: u32, cp: CodePage, text: str) {
+    let enc: Vec<u8> = cp.encode_from_str(text)
+    let len_with_nul: u64 = enc.len() + 1u64
+    let padded: u64 = (len_with_nul + 3u64) & (0xFFFF_FFFF_FFFF_FFFCu64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + padded)
+    b.push_u32_le(VT_LPSTR)
+    b.push_u32_le(len_with_nul.to_u32())
+    b.push_bytes(enc.view_of())
+    b.push_byte(0u8)
+    let p: u64 = len_with_nul
+    while p < padded {
+        b.push_byte(0u8)
+        p += 1u64
+    }
+    list.push(EncProp { pid, body: std.bytes.Bytes.into_vec(move b) })
+}
+
+/// Serialize `SummaryInfo` to a canonical OLE Property Set byte buffer (`\x05SummaryInformation`).
+pub fn SummaryInfo.to_bytes(s: SummaryInfo) -> Vec<u8> {
+    let props: Vec<EncProp> = Vec.new<EncProp>()
+    // Emit in ascending PID order (matching Rust BTreeMap<u32, PropertyValue>).
+    push_i2_prop(mut props, PID_CODEPAGE, s.codepage.id().to_u16())
+    if s.title is .Some(v) {
+        push_lpstr_prop(mut props, PID_TITLE, s.codepage, v)
+    }
+    if s.subject is .Some(v) {
+        push_lpstr_prop(mut props, PID_SUBJECT, s.codepage, v)
+    }
+    if s.author is .Some(v) {
+        push_lpstr_prop(mut props, PID_AUTHOR, s.codepage, v)
+    }
+    if s.keywords is .Some(v) {
+        push_lpstr_prop(mut props, PID_KEYWORDS, s.codepage, v)
+    }
+    if s.comments is .Some(v) {
+        push_lpstr_prop(mut props, PID_COMMENTS, s.codepage, v)
+    }
+    if s.template is .Some(v) {
+        push_lpstr_prop(mut props, PID_TEMPLATE, s.codepage, v)
+    }
+    if s.last_saved_by is .Some(v) {
+        push_lpstr_prop(mut props, PID_LAST_SAVED_BY, s.codepage, v)
+    }
+    if s.uuid is .Some(v) {
+        push_lpstr_prop(mut props, PID_UUID, s.codepage, v)
+    }
+    if s.last_printed is .Some(v) {
+        push_ft_prop(mut props, PID_LAST_PRINTED, v)
+    }
+    if s.creation_time is .Some(v) {
+        push_ft_prop(mut props, PID_CREATION_TIME, v)
+    }
+    if s.last_saved_time is .Some(v) {
+        push_ft_prop(mut props, PID_LAST_SAVE_TIME, v)
+    }
+    if s.page_count is .Some(v) {
+        push_i4_prop(mut props, PID_PAGE_COUNT, v)
+    }
+    if s.word_count is .Some(v) {
+        push_i4_prop(mut props, PID_WORD_COUNT, v)
+    }
+    if s.character_count is .Some(v) {
+        push_i4_prop(mut props, PID_CHARACTER_COUNT, v)
+    }
+    if s.creating_application is .Some(v) {
+        push_lpstr_prop(mut props, PID_CREATING_APP, s.codepage, v)
+    }
+    if s.doc_security is .Some(v) {
+        push_i4_prop(mut props, PID_DOC_SECURITY, v)
+    }
+
+    let num_props: u64 = props.len()
+    let sec_size: u64 = 8u64 + 8u64 * num_props
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(num_props)
+    let pi: u64 = 0u64
+    while pi < num_props {
+        offsets.push(sec_size.to_u32())
+        sec_size += props[pi].body.len()
+        pi += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + sec_size)
+    // Property set header (28 bytes)
+    out.push_u16_le(0xFFFEu16) // BOM
+    out.push_u16_le(0u16) // Format version V0
+    out.push_u16_le(10u16) // OS version
+    out.push_u16_le(2u16) // Win32
+    let z: u64 = 0u64
+    while z < 16u64 {
+        out.push_byte(0u8)
+        z += 1u64
+    }
+    out.push_u32_le(1u32) // num_sections = 1
+    // Section header (20 bytes)
+    out.push_bytes(SUMMARY_FMTID)
+    out.push_u32_le(48u32) // section offset
+    // Section header (8 bytes)
+    out.push_u32_le(sec_size.to_u32())
+    out.push_u32_le(num_props.to_u32())
+    let k: u64 = 0u64
+    while k < num_props {
+        out.push_u32_le(props[k].pid)
+        out.push_u32_le(offsets[k])
+        k += 1u64
+    }
+    let m: u64 = 0u64
+    while m < num_props {
+        out.push_bytes(props[m].body.view_of())
+        m += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

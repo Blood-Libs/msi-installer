@@ -1,0 +1,601 @@
+/// Windows Installer relational schema (`_Tables`, `_Columns`) and transposed columnar
+/// table storage codec.
+///
+/// MSI stores every table in column-major (transposed) layout: all `R` cells of column 0,
+/// followed by all `R` cells of column 1, etc. Integer cells apply sign-bit XOR bias
+/// (`^ 0x8000` for `Int16`, `^ 0x8000_0000` for `Int32`) with raw `0` reserved for `NULL`.
+/// String cells store 1-based `StringRef` indices (`2` bytes or `3` bytes when
+/// `long_string_refs` is set) with `0` reserved for `NULL`.
+namespace msi_installer
+
+// ---------------------------------------------------------------------------
+// Schema & Bitfield Constants
+// ---------------------------------------------------------------------------
+
+pub const TABLES_TABLE_NAME: str = "_Tables"
+pub const COLUMNS_TABLE_NAME: str = "_Columns"
+pub const VALIDATION_TABLE_NAME: str = "_Validation"
+
+pub const MAX_TABLE_COLUMNS: u64 = 32u64
+pub const MAX_TABLE_ROWS: u64 = 65_536u64
+
+pub const COL_FIELD_SIZE_MASK: i32 = 0x00FFi32
+pub const COL_VALID_BIT: i32 = 0x0100i32
+pub const COL_LOCALIZABLE_BIT: i32 = 0x0200i32
+pub const COL_NONBINARY_BIT: i32 = 0x0400i32
+pub const COL_STRING_BIT: i32 = 0x0800i32
+pub const COL_NULLABLE_BIT: i32 = 0x1000i32
+pub const COL_PRIMARY_KEY_BIT: i32 = 0x2000i32
+
+// ---------------------------------------------------------------------------
+// ColumnType, ColumnSpec (Zero-Alloc), Column (Owned), Values
+// ---------------------------------------------------------------------------
+
+/// MSI database column storage type.
+@derive(Copy, Eq, Show)
+pub enum ColumnType {
+    /// 16-bit signed integer (`-32767..=32767`, stored as 2B LE `^ 0x8000`; `0` = NULL).
+    Int16
+    /// 32-bit signed integer (`-2147483647..=2147483647`, stored as 4B LE `^ 0x8000_0000`; `0` = NULL).
+    Int32
+    /// String pool reference (`max_len == 0` means unlimited length).
+    Str { max_len: u16 }
+    /// Binary stream reference (2B LE tag in table row; payload stored in root CFB stream).
+    Binary
+}
+
+/// Decode a `ColumnType` from the `_Columns.Type` bitfield (matching `msi 0.11.1`).
+pub fn ColumnType.from_bitfield(type_bits: i32) -> ColumnType fails { MsiError } {
+    let field_size: i32 = type_bits & COL_FIELD_SIZE_MASK
+    let without_null: i32 = type_bits & (-1i32 ^ COL_NULLABLE_BIT)
+    if without_null == (COL_STRING_BIT | COL_VALID_BIT) {
+        return .Binary
+    }
+    if (type_bits & COL_STRING_BIT) != 0i32 {
+        return .Str { max_len: field_size.to_u16() }
+    }
+    if field_size == 4i32 {
+        if (type_bits & COL_NONBINARY_BIT) == 0i32 {
+            .Int32
+        } else {
+            .Binary
+        }
+    } else if field_size >= 0i32 && field_size <= 2i32 {
+        .Int16
+    } else {
+        fail .InvalidColumnBitfield { bits: type_bits }
+    }
+}
+
+/// Encode the base type bits for `_Columns.Type`.
+@inline(always)
+pub fn ColumnType.base_bitfield(ct: ColumnType) -> i32 {
+    match ct {
+        .Int16 => 2i32,
+        .Int32 => 4i32,
+        .Str { max_len } => COL_STRING_BIT | (max_len.to_i32() & COL_FIELD_SIZE_MASK),
+        .Binary => COL_STRING_BIT | COL_VALID_BIT,
+    }
+}
+
+/// Serialized byte width of a single cell of `ct` in a table stream.
+@inline(always)
+pub fn ColumnType.width(ct: ColumnType, long_string_refs: bool) -> u64 {
+    match ct {
+        .Int16 | .Binary => 2u64,
+        .Int32 => 4u64,
+        .Str { .. } => if long_string_refs { 3u64 } else { 2u64 },
+    }
+}
+
+/// Zero-allocation fixed-size column descriptor for `MsiTableCursor`.
+@derive(Copy, Eq, Show)
+pub struct ColumnSpec {
+    pub name_utf8: [u8; 64]
+    pub name_len: u64
+    pub col_type: ColumnType
+    pub is_nullable: bool
+    pub is_localizable: bool
+    pub is_primary_key: bool
+}
+
+/// Construct an empty placeholder `ColumnSpec` (for stack array initialization).
+pub fn ColumnSpec.empty() -> ColumnSpec {
+    ColumnSpec {
+        name_utf8: [0u8; 64],
+        name_len: 0u64,
+        col_type: .Int16,
+        is_nullable: false,
+        is_localizable: false,
+        is_primary_key: false,
+    }
+}
+
+/// Construct a `ColumnSpec` from UTF-8 name bytes and a `_Columns.Type` bitfield.
+pub fn ColumnSpec.from_bitfield(name: [u8], type_bits: i32) -> ColumnSpec fails { MsiError } {
+    if name.len() > 64u64 {
+        fail .InvalidColumnName
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < name.len() {
+        buf[i] = name[i]
+        i += 1u64
+    }
+    ColumnSpec {
+        name_utf8: buf,
+        name_len: name.len(),
+        col_type: ColumnType.from_bitfield(type_bits)?,
+        is_nullable: (type_bits & COL_NULLABLE_BIT) != 0i32,
+        is_localizable: (type_bits & COL_LOCALIZABLE_BIT) != 0i32,
+        is_primary_key: (type_bits & COL_PRIMARY_KEY_BIT) != 0i32,
+    }
+}
+
+/// Schema constraint flags on a database column (`nullable`, `localizable`, `primary_key`).
+@derive(Copy, Eq, Show)
+pub struct ColumnFlags {
+    pub is_nullable: bool
+    pub is_localizable: bool
+    pub is_primary_key: bool
+}
+
+/// Default column flags (required, non-localizable, non-primary-key).
+pub fn ColumnFlags.none() -> ColumnFlags {
+    ColumnFlags { is_nullable: false, is_localizable: false, is_primary_key: false }
+}
+
+/// Primary key column flags (required, non-localizable, primary key).
+pub fn ColumnFlags.pk() -> ColumnFlags {
+    ColumnFlags { is_nullable: false, is_localizable: false, is_primary_key: true }
+}
+
+/// Nullable column flags (nullable, non-localizable, non-primary-key).
+pub fn ColumnFlags.nullable() -> ColumnFlags {
+    ColumnFlags { is_nullable: true, is_localizable: false, is_primary_key: false }
+}
+
+/// Localizable non-null column flags.
+pub fn ColumnFlags.localizable() -> ColumnFlags {
+    ColumnFlags { is_nullable: false, is_localizable: true, is_primary_key: false }
+}
+
+/// Nullable + localizable column flags.
+pub fn ColumnFlags.nullable_localizable() -> ColumnFlags {
+    ColumnFlags { is_nullable: true, is_localizable: true, is_primary_key: false }
+}
+
+/// Construct a `ColumnSpec` from explicit `ColumnFlags` (used for built-in `_Tables` / `_Columns`).
+pub fn ColumnSpec.new_ascii(
+    name: [u8],
+    col_type: ColumnType,
+    flags: ColumnFlags,
+) -> ColumnSpec {
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = if name.len() <= 64u64 { name.len() } else { 64u64 }
+    let i: u64 = 0u64
+    while i < n {
+        buf[i] = name[i]
+        i += 1u64
+    }
+    ColumnSpec {
+        name_utf8: buf,
+        name_len: n,
+        col_type,
+        is_nullable: flags.is_nullable,
+        is_localizable: flags.is_localizable,
+        is_primary_key: flags.is_primary_key,
+    }
+}
+
+/// Owned database column schema definition.
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub col_type: ColumnType
+    pub is_nullable: bool
+    pub is_localizable: bool
+    pub is_primary_key: bool
+}
+
+/// Create a new non-null, non-localizable, non-PK column definition.
+pub fn Column.new(name: str, col_type: ColumnType) -> Column {
+    Column {
+        name: name.clone(),
+        col_type,
+        is_nullable: false,
+        is_localizable: false,
+        is_primary_key: false,
+    }
+}
+
+/// Create a `Column` with explicit `ColumnFlags`.
+pub fn Column.with_flags(
+    name: str,
+    col_type: ColumnType,
+    flags: ColumnFlags,
+) -> Column {
+    Column {
+        name: name.clone(),
+        col_type,
+        is_nullable: flags.is_nullable,
+        is_localizable: flags.is_localizable,
+        is_primary_key: flags.is_primary_key,
+    }
+}
+
+/// Compute the `_Columns.Type` 16-bit schema bitfield for this column (matching `msi 0.11.1`).
+pub fn Column.bitfield(c: Column) -> i32 {
+    let bits: i32 = c.col_type.base_bitfield() | COL_VALID_BIT
+    if c.is_localizable {
+        bits = bits | COL_LOCALIZABLE_BIT
+    }
+    if c.is_nullable {
+        bits = bits | COL_NULLABLE_BIT
+    }
+    let nonbinary: bool = match c.col_type {
+        .Int16 | .Str { .. } => true,
+        .Int32 | .Binary => false,
+    }
+    if nonbinary {
+        bits = bits | COL_NONBINARY_BIT
+    }
+    if c.is_primary_key {
+        bits = bits | COL_PRIMARY_KEY_BIT
+    }
+    bits
+}
+
+/// Validate whether `val` is legal for column `c` (type, nullability, integer range).
+pub fn Column.is_valid_value(c: Column, val: MsiValue) -> bool {
+    match val {
+        .Null => c.is_nullable && c.col_type != .Binary,
+        .Int { value } => match c.col_type {
+            .Int16 => value > -32768i32 && value <= 32767i32,
+            .Int32 => value.to_u32() != 0x8000_0000u32,
+            .Str { .. } | .Binary => false,
+        },
+        .Str { .. } => match c.col_type {
+            .Str { .. } => true,
+            .Int16 | .Int32 | .Binary => false,
+        },
+        .Binary => c.col_type == .Binary,
+    }
+}
+
+/// Indirect zero-allocation cell value returned by `MsiTableCursor`.
+@derive(Copy, Eq, Show)
+pub enum MsiValueRef {
+    Null
+    Int { value: i32 }
+    StrRef { id: u32 }
+    Binary
+}
+
+/// Compare two `MsiValueRef` cells for canonical MSI row ordering (matches `rust-msi`).
+pub fn compare_value_ref(a: MsiValueRef, b: MsiValueRef) -> i32 {
+    let ta: u8 = match a {
+        .Null => 0u8,
+        .Int { .. } => 1u8,
+        .StrRef { .. } => 2u8,
+        .Binary => 3u8,
+    }
+    let tb: u8 = match b {
+        .Null => 0u8,
+        .Int { .. } => 1u8,
+        .StrRef { .. } => 2u8,
+        .Binary => 3u8,
+    }
+    if ta < tb {
+        return -1i32
+    }
+    if ta > tb {
+        return 1i32
+    }
+    match a {
+        .Null | .Binary => 0i32,
+        .Int { value } => {
+            let bv: i32 = match b {
+                .Int { value } => value,
+                _ => 0i32,
+            }
+            if value < bv { -1i32 } else if value > bv { 1i32 } else { 0i32 }
+        }
+        .StrRef { id } => {
+            let bid: u32 = match b {
+                .StrRef { id } => id,
+                _ => 0u32,
+            }
+            if id < bid { -1i32 } else if id > bid { 1i32 } else { 0i32 }
+        }
+    }
+}
+
+/// Owned resolved cell value in a database table row.
+@derive(Eq, Show)
+pub enum MsiValue {
+    Null
+    Int { value: i32 }
+    Str { value: str }
+    Binary
+}
+
+/// Clone an `MsiValue`.
+pub fn MsiValue.clone_val(v: MsiValue) -> MsiValue {
+    match v {
+        .Null => .Null,
+        .Int { value } => .Int { value },
+        .Str { value } => .Str { value: value.clone() },
+        .Binary => .Binary,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cell Encoding / Decoding (Bias XOR & StringRef)
+// ---------------------------------------------------------------------------
+
+/// Decode an MSI biased 16-bit integer cell (`0` = Null, else `(raw ^ 0x8000) as i16 as i32`).
+@inline(always)
+pub fn decode_msi_int16(raw: u16) -> MsiValueRef {
+    if raw == 0u16 {
+        .Null
+    } else {
+        let unbiased: i16 = (raw ^ 0x8000u16).to_i16()
+        .Int { value: unbiased.to_i32() }
+    }
+}
+
+/// Encode an `Int16` value (`-32767..=32767`) into its biased 16-bit wire representation.
+@inline(always)
+pub fn encode_msi_int16(val: i32) -> u16 fails { MsiError } {
+    if val <= -32768i32 || val > 32767i32 {
+        fail .InvalidIntRange { value: val }
+    }
+    val.to_i16().to_u16() ^ 0x8000u16
+}
+
+/// Decode an MSI biased 32-bit integer cell (`0` = Null, else `(raw ^ 0x8000_0000) as i32`).
+@inline(always)
+pub fn decode_msi_int32(raw: u32) -> MsiValueRef {
+    if raw == 0u32 {
+        .Null
+    } else {
+        .Int { value: (raw ^ 0x8000_0000u32).to_i32() }
+    }
+}
+
+/// Encode an `Int32` value (`-2147483647..=2147483647`) into its biased 32-bit wire value.
+@inline(always)
+pub fn encode_msi_int32(val: i32) -> u32 fails { MsiError } {
+    let raw_u32: u32 = val.to_u32()
+    if raw_u32 == 0x8000_0000u32 {
+        fail .InvalidIntRange { value: val }
+    }
+    raw_u32 ^ 0x8000_0000u32
+}
+
+/// Write a single `MsiValueRef` cell into `out` according to `ct` and `long_string_refs`.
+pub fn write_value_ref(
+    mut out: std.bytes.Bytes,
+    ct: ColumnType,
+    vref: MsiValueRef,
+    long_string_refs: bool,
+) -> () fails { MsiError } {
+    match ct {
+        .Int16 => match vref {
+            .Null => out.push_u16_le(0u16),
+            .Int { value } => out.push_u16_le(encode_msi_int16(value)?),
+            .StrRef { .. } | .Binary => fail .InvalidValueType { col_index: 0u64 },
+        },
+        .Int32 => match vref {
+            .Null => out.push_u32_le(0u32),
+            .Int { value } => out.push_u32_le(encode_msi_int32(value)?),
+            .StrRef { .. } | .Binary => fail .InvalidValueType { col_index: 0u64 },
+        },
+        .Str { .. } => {
+            let sid: u32 = match vref {
+                .Null => 0u32,
+                .StrRef { id } => id,
+                .Int { .. } | .Binary => fail .InvalidValueType { col_index: 0u64 },
+            }
+            if long_string_refs {
+                if sid > MAX_STRING_REF {
+                    fail .InvalidStringRef { id: sid }
+                }
+                out.push_u16_le((sid & 0xFFFFu32).to_u16())
+                out.push_byte(((sid >> 16u32) & 0xFFu32).to_u8())
+            } else {
+                if sid > 65535u32 {
+                    fail .InvalidStringRef { id: sid }
+                }
+                out.push_u16_le(sid.to_u16())
+            }
+        }
+        .Binary => match vref {
+            .Binary => out.push_u16_le(1u16),
+            .Null | .Int { .. } | .StrRef { .. } => fail .InvalidValueType { col_index: 0u64 },
+        },
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Transposed Columnar Cursor (`MsiTableCursor`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation random-access & streaming cursor over an MSI transposed columnar table.
+@derive(Copy)
+pub struct MsiTableCursor {
+    pub col_count: u64
+    pub col_types: [ColumnType; 32]
+    pub col_offsets: [u64; 32]
+    pub col_widths: [u64; 32]
+    pub num_rows: u64
+    pub long_string_refs: bool
+    pub has_stream: bool
+    pub stream_map: CfbStreamMap
+}
+
+/// Build an `MsiTableCursor` for a table whose stream may or may not exist in `cfb`
+/// (`0` heap allocations). If the stream does not exist, `num_rows == 0`.
+pub fn MsiTableCursor.open(
+    cfb: CfbView,
+    table_name_utf8: [u8],
+    col_types_in: [ColumnType],
+    long_string_refs: bool,
+) -> MsiTableCursor fails { MsiError } {
+    let col_count: u64 = col_types_in.len()
+    if col_count == 0u64 || col_count > MAX_TABLE_COLUMNS {
+        fail .IncompleteColumns
+    }
+    let col_types: [ColumnType; 32] = [.Int16; 32]
+    let col_widths: [u64; 32] = [0u64; 32]
+    let row_size: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < col_count {
+        let ct: ColumnType = col_types_in[ci]
+        let w: u64 = ct.width(long_string_refs)
+        col_types[ci] = ct
+        col_widths[ci] = w
+        row_size += w
+        ci += 1u64
+    }
+
+    let enc_name: [u8; 64] = [0u8; 64]
+    let enc_len: u64 = encode_stream_name_utf16le_into(table_name_utf8, true, mut enc_name)?
+    let entry_opt: Option<CfbDirEntry> = cfb.find_root_child_utf16le(enc_name[0u64..enc_len])?
+    let .Some(entry) = entry_opt else {
+        return MsiTableCursor {
+            col_count,
+            col_types,
+            col_offsets: [0u64; 32],
+            col_widths,
+            num_rows: 0u64,
+            long_string_refs,
+            has_stream: false,
+            stream_map: CfbStreamMap.empty(),
+        }
+    }
+
+    let smap: CfbStreamMap = CfbStreamMap.from_entry(cfb, entry)?
+    let slen: u64 = smap.stream_len
+    let num_rows: u64 = if row_size == 0u64 { 0u64 } else { slen / row_size }
+    if num_rows > MAX_TABLE_ROWS || num_rows > cfb.limits.max_rows_per_table {
+        fail .TooManyRows { rows: num_rows }
+    }
+    let col_offsets: [u64; 32] = [0u64; 32]
+    let acc: u64 = 0u64
+    let oj: u64 = 0u64
+    while oj < col_count {
+        col_offsets[oj] = acc
+        acc = checked_add_u64(acc, checked_mul_u64(num_rows, col_widths[oj])?)?
+        oj += 1u64
+    }
+    if acc > slen {
+        fail .RowDataTruncated { expected: acc, available: slen }
+    }
+
+    MsiTableCursor {
+        col_count,
+        col_types,
+        col_offsets,
+        col_widths,
+        num_rows,
+        long_string_refs,
+        has_stream: true,
+        stream_map: smap,
+    }
+}
+
+/// Open the built-in `_Tables` catalog cursor (`1` column: `Name: Str(64)` PK) with `0` heap allocs.
+pub fn MsiTableCursor.open_tables_catalog(
+    cfb: CfbView,
+    long_string_refs: bool,
+) -> MsiTableCursor fails { MsiError } {
+    let cts: [ColumnType; 1] = [.Str { max_len: 64u16 }]
+    MsiTableCursor.open(cfb, TABLES_TABLE_NAME, cts, long_string_refs)?
+}
+
+/// Open the built-in `_Columns` catalog cursor (`4` columns: `Table`, `Number`, `Name`, `Type`)
+/// with `0` heap allocs.
+pub fn MsiTableCursor.open_columns_catalog(
+    cfb: CfbView,
+    long_string_refs: bool,
+) -> MsiTableCursor fails { MsiError } {
+    let cts: [ColumnType; 4] = [
+        .Str { max_len: 64u16 },
+        .Int16,
+        .Str { max_len: 64u16 },
+        .Int16,
+    ]
+    MsiTableCursor.open(cfb, COLUMNS_TABLE_NAME, cts, long_string_refs)?
+}
+
+/// Read cell `(row_idx, col_idx)` directly from the transposed columnar stream (`O(1)`, `0` allocs).
+@inline
+pub fn MsiTableCursor.read_cell(
+    cur: MsiTableCursor,
+    cfb: CfbView,
+    row_idx: u64,
+    col_idx: u64,
+) -> MsiValueRef fails { MsiError } {
+    if row_idx >= cur.num_rows || col_idx >= cur.col_count {
+        fail .RowDataTruncated { expected: row_idx + 1u64, available: cur.num_rows }
+    }
+    let off: u64 = cur.col_offsets[col_idx] + row_idx * cur.col_widths[col_idx]
+    match cur.col_types[col_idx] {
+        .Int16 => decode_msi_int16(cur.stream_map.read_u16_le_at(cfb, off)?),
+        .Int32 => decode_msi_int32(cur.stream_map.read_u32_le_at(cfb, off)?),
+        .Str { .. } => {
+            let sid: u32 = if cur.long_string_refs {
+                cur.stream_map.read_u24_le_at(cfb, off)?
+            } else {
+                cur.stream_map.read_u16_le_at(cfb, off)?.to_u32()
+            }
+            if sid == 0u32 { .Null } else { .StrRef { id: sid } }
+        }
+        .Binary => {
+            let _ = cur.stream_map.read_u16_le_at(cfb, off)?
+            .Binary
+        }
+    }
+}
+
+/// Read all cells of row `row_idx` into `out[0..cur.col_count]` with `0` heap allocations.
+pub fn MsiTableCursor.read_row_into(
+    cur: MsiTableCursor,
+    cfb: CfbView,
+    row_idx: u64,
+    mut out: [MsiValueRef],
+) -> u64 fails { MsiError } {
+    if out.len() < cur.col_count {
+        fail .BufferTooSmall { needed: cur.col_count, capacity: out.len() }
+    }
+    let ci: u64 = 0u64
+    while ci < cur.col_count {
+        out[ci] = cur.read_cell(cfb, row_idx, ci)?
+        ci += 1u64
+    }
+    cur.col_count
+}
+
+/// Populate `ColumnSpec` definitions for the built-in `_Tables` catalog table (`0` allocs).
+pub fn fill_tables_catalog_specs(mut dst: [ColumnSpec]) -> u64 fails { MsiError } {
+    if dst.len() < 1u64 {
+        fail .BufferTooSmall { needed: 1u64, capacity: dst.len() }
+    }
+    dst[0u64] = ColumnSpec.new_ascii("Name", .Str { max_len: 64u16 }, ColumnFlags.pk())
+    1u64
+}
+
+/// Populate `ColumnSpec` definitions for the built-in `_Columns` catalog table (`0` allocs).
+pub fn fill_columns_catalog_specs(mut dst: [ColumnSpec]) -> u64 fails { MsiError } {
+    if dst.len() < 4u64 {
+        fail .BufferTooSmall { needed: 4u64, capacity: dst.len() }
+    }
+    dst[0u64] = ColumnSpec.new_ascii("Table", .Str { max_len: 64u16 }, ColumnFlags.pk())
+    dst[1u64] = ColumnSpec.new_ascii("Number", .Int16, ColumnFlags.pk())
+    dst[2u64] = ColumnSpec.new_ascii("Name", .Str { max_len: 64u16 }, ColumnFlags.none())
+    dst[3u64] = ColumnSpec.new_ascii("Type", .Int16, ColumnFlags.none())
+    4u64
+}
