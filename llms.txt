@@ -1,0 +1,29 @@
+# msi-installer (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Microsoft Windows Installer (.msi) codec: embedded MS-CFB v3/v4, 6-bit stream names, _StringPool/_StringData, columnar tables, SummaryInformation & MsiWriter
+
+- Version: v0.1.0
+- Package name: msi_installer
+- Install: `blood pkg add github:Blood-Libs/msi-installer@v0.1.0 --name msi_installer`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Text, Search & Unicode
+- Repository: https://github.com/Blood-Libs/msi-installer
+- Docs: https://blood-libs.github.io/msi-installer/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.296 ms vs Rust 0.464 ms (1.57x Rust/Blood)
+- WASM32: Blood 0.430 ms (Rust N/A freestanding)
+- Native ELF: Blood 189.8 KiB vs Rust 649.8 KiB (-71%)
+- Peak RSS: Blood 1852 KiB vs Rust 2876 KiB (-36%)
+
+## Modules (8 source files, 6627 LOC, 36 pub fn)
+- `cfb_mini.blood` (1324 LOC, 2 pub fn, 25 pub types)
+- `error.blood` (648 LOC, 15 pub fn, 3 pub types)
+- `reader.blood` (788 LOC, 0 pub fn, 11 pub types)
+- `streamname.blood` (377 LOC, 11 pub fn, 8 pub types)
+- `stringpool.blood` (455 LOC, 0 pub fn, 7 pub types)
+- `summary.blood` (655 LOC, 0 pub fn, 27 pub types)
+- `table.blood` (601 LOC, 8 pub fn, 19 pub types)
+- `writer.blood` (394 LOC, 0 pub fn, 1 pub types)
