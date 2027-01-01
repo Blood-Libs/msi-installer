@@ -1,8 +1,18 @@
 # `msi_installer` (`Blood-Libs/msi-installer`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/msi-installer@v0.1.0 --name msi_installer` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/msi-installer/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/msi-installer/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/msi-installer@v0.1.0 --name msi_installer`
+> **Docs & Benchmarks:** [blood-libs.github.io/msi-installer/](https://blood-libs.github.io/msi-installer/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Data, Formats & Docs
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.296 ms | 0.464 ms | **Blood 1.57× faster** |
+| WASM32 `Oz` gz | 16.5 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 189.8 KiB / 1852 KiB | 649.8 KiB / 2876 KiB | -71% ELF |
+| LLVM Tests | 41/41 passed (1.03s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) zero-allocation codec for **Microsoft Windows Installer** packages
 (`.msi`, `.msm`, `.msp`, `.mst`): embedded zero-dependency MS-CFB / OLE2 v3 & v4 container,
